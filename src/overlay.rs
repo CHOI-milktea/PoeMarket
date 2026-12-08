@@ -128,9 +128,9 @@ enum Kind {
     Text { text: String, font: Font, color: COLORREF, wrap: bool },
     Check { key: String, text: String, color: COLORREF },
     /// 옵션 줄 오른쪽 끝의 조건 칸 (수 + 화살표). 체크한 줄에만 보인다.
-    /// 화살표를 누르면 방향이, 수를 누르면 기준값(같은 계층 최소값 ↔ 현재 수치)이 바뀐다 (toggle일 때만)
+    /// 화살표를 누르면 방향이, 수를 누르면 기준값(같은 계층 최소값 ↔ 현재 수치)이 바뀐다 (그 방향의 toggle일 때만)
     /// nums: 방향별로 보여 줄 수 (↑, ↓) — 같은 계층 최소값 기준, nums_now: 현재 수치 기준
-    Cond { key: String, nums: (String, String), nums_now: (String, String), toggle: bool, arrow_w: i32 },
+    Cond { key: String, nums: (String, String), nums_now: (String, String), toggle: (bool, bool), arrow_w: i32 },
     Divider,
     /// wide: 창 오른쪽 끝까지 넓히고 글은 가운데. pad: 버튼 왼쪽 끝 ~ 글 시작
     Button { action: Option<Action>, text: String, wide: bool, pad: i32 },
@@ -213,10 +213,10 @@ pub enum Line {
         nums: (String, String),
         dir: crate::search::Dir,
         mem: (String, f64),
-        /// 현재 수치 기준의 수, 기본 기준값이 현재 수치인가, 수를 눌러 바꿀 수 있는가
+        /// 현재 수치 기준의 수, 기본 기준값이 현재 수치인가, 방향(↑, ↓)마다 수를 눌러 바꿀 수 있는가
         nums_now: (String, String),
         now: bool,
-        toggle: bool,
+        toggle: (bool, bool),
     },
     /// 가로 한 줄 선택지 (하나만). required면 끌 수 없다
     Radio { entries: Vec<(String, String, bool)>, required: bool },
@@ -1418,9 +1418,13 @@ impl Overlay {
             _ => None,
         }) {
             if on_num {
-                // 수: 같은 계층 최소값 ↔ 현재 수치. 둘이 같은 줄이나 값 조건이 없는(–) 줄은 눌러도 그대로
-                let any = self.dirs.get(&key) == Some(&crate::search::Dir::Any);
-                if toggle && !any {
+                // 수: 같은 계층 최소값 ↔ 현재 수치. 지금 방향에서 둘이 같거나 값 조건이 없으면(–) 눌러도 그대로
+                let can = match self.dirs.get(&key) {
+                    Some(crate::search::Dir::Up) => toggle.0,
+                    Some(crate::search::Dir::Down) => toggle.1,
+                    _ => false,
+                };
+                if can {
                     if let Some(n) = self.bases.get_mut(&key) {
                         *n = !*n;
                         if let Some((mk, _)) = self.cond_mem.get(&key) {
@@ -2289,7 +2293,7 @@ mod render_test {
                             let toggles: Vec<(i32, i32)> = with(|o| {
                                 o.items
                                     .iter()
-                                    .filter(|x| matches!(&x.kind, Kind::Cond { toggle: true, .. }))
+                                    .filter(|x| matches!(&x.kind, Kind::Cond { key, toggle, .. } if (if o.dirs.get(key) == Some(&crate::search::Dir::Down) { toggle.1 } else { toggle.0 })))
                                     .map(|x| (x.rect.left + 1, (x.rect.top + x.rect.bottom) / 2))
                                     .collect()
                             })
@@ -2422,7 +2426,7 @@ mod render_test {
             ("fmod:0".into(), "최대 생명력 +45 (분열)".into(), true, "fractured"),
             ("flag:misc:corrupted".into(), "타락".into(), true, "flag"),
         ];
-        let cond = |n: &str, d: Dir, s: f64, k: &str| (k.to_string(), Cond { nums: (n.to_string(), n.to_string()), dir: d, mem: (format!("t|{k}"), s), nums_now: (n.to_string(), n.to_string()), now: false, toggle: false });
+        let cond = |n: &str, d: Dir, s: f64, k: &str| (k.to_string(), Cond { nums: (n.to_string(), n.to_string()), dir: d, mem: (format!("t|{k}"), s), nums_now: (n.to_string(), n.to_string()), now: false, toggle: (false, false) });
         let conds: HashMap<String, Cond> = [
             cond("150", Dir::Up, 1.0, "mod:0"),
             cond("65", Dir::Up, 1.0, "mod:1"),
@@ -2584,7 +2588,7 @@ mod render_test {
                     mem: (format!("test|{k}"), *s),
                     nums_now: (n.to_string(), n.to_string()),
                     now: *k == "mod:4",
-                    toggle: *k == "mod:4",
+                    toggle: (false, *k == "mod:4"), // mod:4는 ↓ 줄
                 }))
             .collect();
             o.set_title_color(title_color("고유")); // 깊은 심연은 고유 투구

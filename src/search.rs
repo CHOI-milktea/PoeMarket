@@ -1618,7 +1618,7 @@ pub fn build_query_with(
                 // 사용자가 고른 방향 (옵션 창의 ↑↓–)
                 let with_dir = |mut f: Value| {
                     if let Some(d) = dir {
-                        apply_dir(&mut f, &text, d);
+                        apply_dir(&mut f, &text, d, current);
                     }
                     f
                 };
@@ -1920,8 +1920,10 @@ fn display_range(line: &str) -> Option<(f64, f64)> {
 
 /// 사용자가 고른 방향으로 조건을 바꾼다. 방향이 기존 조건과 같으면 그대로.
 /// 반대로 바뀌면 기준값도 같은 등급 범위의 반대쪽 끝으로 ('-9(-10--8)'은 기존 '최소 -10' → '최대 -8' —
-/// 그대로 '최대 -10'이면 이 아이템 자신도 빠진다). 기준값이 지금 값이면(고유 아이템) 그대로 둔다.
-fn apply_dir(f: &mut Value, line: &str, d: Dir) {
+/// 그대로 '최대 -10'이면 이 아이템 자신도 빠진다). 기준값이 지금 값이면(고유 아이템, 수를 눌러 고른 것) 그대로 둔다.
+/// current: `mod_filter`에 준 것과 같은 기준값 — 범위가 하나인 줄은 이것으로 정한다. 값만 보고 정하면
+/// 롤이 계층 최소값과 같은 줄('+46(46-48)')은 계층 기준이어도 지금 값으로 보여 ↓가 48로 안 옮겨 간다
+fn apply_dir(f: &mut Value, line: &str, d: Dir, current: Option<bool>) {
     let Some((t, now)) = filter_dir(f, line) else { return };
     match d {
         Dir::Any => {
@@ -1935,7 +1937,10 @@ fn apply_dir(f: &mut Value, line: &str, d: Dir) {
             let mut t2 = t;
             if d != now && pair_numbers(&strip_ranges(line)).is_none() {
                 let cur = numbers(&strip_ranges(line)).first().and_then(|&(a, b)| strip_ranges(line)[a..b].parse::<f64>().ok());
-                let at_current = cur.is_some_and(|c| (c * sign - t).abs() < 1e-9);
+                let at_current = match tier_rolls(line).as_slice() {
+                    [(_, lo, hi)] => use_now(current, *lo, *hi),
+                    _ => cur.is_some_and(|c| (c * sign - t).abs() < 1e-9),
+                };
                 if let (false, Some((a, b))) = (at_current, display_range(line)) {
                     let (x, y) = (a * sign, b * sign);
                     t2 = if trade_up { x.min(y) } else { x.max(y) };
@@ -1960,8 +1965,9 @@ pub struct Cond {
     pub nums_now: (String, String),
     /// 기본 기준값이 현재 수치인가: 사용자가 바꾼 것 → 규칙(`exact_tier`, 고유는 늘 현재)
     pub now: bool,
-    /// 수를 눌러 기준값을 바꿀 수 있는가 — 두 기준의 수가 같으면(롤이 계층 최소값이거나 범위가 없으면) 바꿔도 그대로라 못 바꾼다
-    pub toggle: bool,
+    /// 방향(↑, ↓)마다 수를 눌러 기준값을 바꿀 수 있는가 — 그 방향에서 두 기준의 수가 같으면 바꿔도 그대로라 못 바꾼다.
+    /// '+46(46-48)'은 ↑에선 둘 다 46이라 못 누르고, ↓에선 48 / 46이라 누를 수 있다
+    pub toggle: (bool, bool),
 }
 
 /// 줄 기준 방향 ↔ 거래소 값 기준 (sign: 줄의 수와 거래소 값의 부호 관계)
@@ -2026,10 +2032,10 @@ pub fn mod_conditions(defs: &Defs, item: &ParsedItem) -> HashMap<String, Cond> {
         };
         let nums = (shown(Dir::Up, Some(false)), shown(Dir::Down, Some(false)));
         let nums_now = (shown(Dir::Up, Some(true)), shown(Dir::Down, Some(true)));
-        let toggle = nums != nums_now;
+        let toggle = (nums.0 != nums_now.0, nums.1 != nums_now.1);
         // 기본 기준값: 사용자가 바꾼 것 → 규칙대로 걸었을 때 현재 수치 쪽과 같은가
         let now = match crate::optdirs::get_base(&mem_key) {
-            Some(n) if toggle => n,
+            Some(n) if toggle.0 || toggle.1 => n,
             _ => (shown(Dir::Up, None), shown(Dir::Down, None)) == nums_now,
         };
         out.insert(key, Cond { nums, dir, mem: (mem_key, sign), nums_now, now, toggle });
@@ -3708,24 +3714,42 @@ mod dir_tests {
         // 레어 '-9(-10--8)': 기존 '최소 -10' → ↓ '최대 -8' (같은 등급 전체), ↑로 두면 그대로
         let line = "스킬의 총 마나 소모 -9(-10--8)";
         let mut f = json!({"id": "explicit.stat_3736589033", "value": {"min": -10.0}});
-        apply_dir(&mut f, line, Dir::Down);
+        apply_dir(&mut f, line, Dir::Down, Some(false));
         assert_eq!(f["value"], json!({"max": -8.0}));
         let mut f = json!({"id": "x", "value": {"min": -10.0}});
-        apply_dir(&mut f, line, Dir::Up);
+        apply_dir(&mut f, line, Dir::Up, Some(false));
         assert_eq!(f["value"], json!({"min": -10.0}));
+        // 규칙대로면(폭 2·값 10 이하) 지금 값 -9로 걸려 있다 → ↓도 -9
+        let mut f = json!({"id": "x", "value": {"min": -9.0}});
+        apply_dir(&mut f, line, Dir::Down, None);
+        assert_eq!(f["value"], json!({"max": -9.0}));
+        // 롤이 계층 최소값과 같은 줄: 계층 기준이면 ↓는 계층 최대값 48, 지금 값 기준이면 46
+        let line = "번개 저항 +46(46-48)%";
+        for (cur, want) in [(None, 48.0), (Some(false), 48.0), (Some(true), 46.0)] {
+            let mut f = json!({"id": "x", "value": {"min": 46.0}});
+            apply_dir(&mut f, line, Dir::Down, cur);
+            assert_eq!(f["value"], json!({"max": want}), "{cur:?}");
+        }
+        // 반대로 롤이 계층 최대값인 줄: ↓는 두 기준 다 48 (계층 기준 '최소 46' → 반대쪽 끝 48, 지금 값 48 그대로)
+        let line = "번개 저항 +48(46-48)%";
+        for (cur, from) in [(Some(false), 46.0), (Some(true), 48.0)] {
+            let mut f = json!({"id": "x", "value": {"min": from}});
+            apply_dir(&mut f, line, Dir::Down, cur);
+            assert_eq!(f["value"], json!({"max": 48.0}), "{cur:?}");
+        }
         // '30(25-35)% 감소' (거래소 값 -30): 기존 '최대 -25'(25% 이상 감소) → ↓ '최소 -35'(35% 이하 감소)
         let line = "능력치 요구사항 30(25-35)% 감소";
         let mut f = json!({"id": "x", "value": {"max": -25.0}});
-        apply_dir(&mut f, line, Dir::Down);
+        apply_dir(&mut f, line, Dir::Down, None);
         assert_eq!(f["value"], json!({"min": -35.0}));
         // 고유: 기준값이 지금 값(45) → 방향만 바뀐다
         let line = "받는 물리 피해 45(40-50)% 증가";
         let mut f = json!({"id": "x", "value": {"min": 45.0}});
-        apply_dir(&mut f, line, Dir::Down);
+        apply_dir(&mut f, line, Dir::Down, Some(true));
         assert_eq!(f["value"], json!({"max": 45.0}));
         // 값 없음
         let mut f = json!({"id": "x", "value": {"min": 45.0}});
-        apply_dir(&mut f, line, Dir::Any);
+        apply_dir(&mut f, line, Dir::Any, Some(true));
         assert!(f.get("value").is_none());
     }
 }
