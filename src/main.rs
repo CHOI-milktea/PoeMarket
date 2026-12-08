@@ -733,4 +733,12 @@ fn main() {
         }
     }
     log!("종료합니다.");
+    // 여기서 main이 돌아가면 Windows가 DLL 정리(DLL_PROCESS_DETACH)를 하는데 4초 넘게 걸린다
+    // (2026-12-09 측정: 종료 요청 → 여기까지 9ms, 프로세스가 끝나기까지 4.4초). 업데이트 때는 새 프로세스가
+    // 이걸 기다렸다 시작해서 그만큼 늦었다. 할 일(알림 아이콘·후크 해제, 로그·설정·캐시 쓰기)은 다 끝났고
+    // 다른 스레드는 정리해도 어차피 강제로 끝나므로, 정리를 건너뛰고 바로 끝낸다
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
 }
