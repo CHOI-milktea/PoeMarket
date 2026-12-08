@@ -126,9 +126,16 @@ Path of Exile 1·2 **한글 클라이언트**용 시세 확인 오버레이입�
 2. `build.bat` → 서명된 `dist\PoeMarket\PoeMarket.exe`.
    의존성이 바뀌었으면 `THIRD-PARTY-NOTICES.txt`도 새로 쓰이니 함께 커밋합니다.
 3. 소스를 커밋·푸시합니다.
-4. 저장소 → **Releases** → **Draft a new release** → 태그 `v0.1.1`(버전과 같게) → 설명에 바뀐 점
-   (묻는 창에 앞 12줄이 보입니다) → `dist\PoeMarket\PoeMarket.exe`를 끌어다 붙임 → **Publish release**.
-   업데이트와 README의 다운로드 링크가 `PoeMarket.exe`라는 이름으로 찾으므로 파일 이름을 바꾸지 마세요.
+4. 바뀐 점을 글 파일(UTF-8)에 적고 [release.ps1](release.ps1)로 올립니다. 업데이트를 묻는 창에 앞 12줄이 보입니다.
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File release.ps1 -Notes notes.txt
+   ```
+
+   태그 `v<버전>`으로 릴리스를 만들고 `dist\PoeMarket\PoeMarket.exe`를 붙입니다. 그 전에 exe가 `SIGNER`로
+   서명됐는지, 소스가 커밋·푸시됐는지, 같은 태그가 이미 있는지 확인합니다. 로그인은 git 푸시가 쓰는 GitHub
+   로그인을 그대로 빌려 씁니다. 웹에서 직접 올려도 되지만, 업데이트와 README의 다운로드 링크가 `PoeMarket.exe`라는
+   이름으로 찾으므로 파일 이름을 바꾸면 안 됩니다.
 
 서명 인증서를 바꾸면 [src/update.rs](src/update.rs)의 `SIGNER`도 바꿔야 하고, 그 전 버전들은 새 인증서
 빌드를 받지 않습니다 (한 번은 손으로 교체).
