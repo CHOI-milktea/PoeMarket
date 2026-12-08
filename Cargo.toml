@@ -1,0 +1,84 @@
+[package]
+name = "poe_market"
+version = "0.1.0"
+edition = "2021"
+description = "POE 한국 서버 시세검색 오버레이 (파이썬판 poe_maket의 러스트 재작성)"
+publish = false
+
+[[bin]]
+name = "PoeMarket"
+path = "src/main.rs"
+
+[features]
+# 관리자 권한 요청(UAC) 매니페스트. 게임이 관리자 권한이라 배포판에는 필요하다.
+# 개발 중에는 끈다 — 켜면 실행할 때마다 UAC 창이 떠서 시험을 못 한다.
+admin = []
+
+[dependencies]
+# Win32 API를 그대로 부르는 얇은 바인딩 (C 컴파일러 불필요)
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_GdiPlus",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_HiDpi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# 탐색기(COM)에게 주소를 대신 열게 할 때만 쓴다 — 관리자 권한에서 일반 권한 브라우저로, 주소를 자르지 않고
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    # 오버레이 글자 (브라우저와 같은 회색조 부드러운 글자)
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Foundation_Numerics",
+] }
+serde = { version = "1", features = ["derive"] }
+# preserve_order: config.json을 다시 쓸 때 사용자가 적은 키 순서를 지킨다 (파이썬판 dict와 같게)
+serde_json = { version = "1", features = ["raw_value", "preserve_order"] }
+# HTTPS: Windows 내장 TLS(SChannel)를 쓴다 — OpenSSL·rustls/ring(C 컴파일러 필요)을 피한다
+ureq = { version = "2.12", default-features = false, features = ["native-tls", "gzip"] }
+native-tls = "0.2"
+# 게임 클라이언트(Content.ggpk) 번들의 Oodle 압축 풀기 — 순수 러스트 (화폐거래소 이름 다리)
+oozextract = { version = "0.5.7", default-features = false }
+
+[build-dependencies]
+# 매니페스트를 순수 러스트로 박아 넣는다 (windres 같은 외부 도구 없이 GNU/MSVC 모두)
+embed-manifest = "1.4"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# 압축 풀기는 크기보다 속도 (패치 뒤 한 번 수 MB를 푼다)
+[profile.release.package.oozextract]
+opt-level = 3
+
+# 시험 실행용 빠른 빌드 (run.bat): 최적화는 조금만, 링크 때 전체 최적화(LTO) 없이, 바뀐 부분만 다시
+[profile.fast]
+inherits = "release"
+opt-level = 1
+lto = false
+codegen-units = 256
+incremental = true
+strip = false

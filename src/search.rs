@@ -1,0 +1,3641 @@
+//! 거래소 장비 검색 (파이썬판 trade_api.py의 검색 옵션·쿼리·조회 + main.py do_option_search 이식).
+//!
+//! 순서: 아이템 → 고를 수 있는 옵션(범위·DPS·옵션 줄) → 고른 것으로 쿼리 → 검색 → 매물 조회
+//! → 인게임 교환소 시세로 다시 정렬. 화면(4단계)이 생기기 전까지는 옵션 창의 기본 선택으로 검색한다.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use serde_json::{json, Map, Value};
+
+use crate::defs::{game_key, loose_nums, norm_nums, strip_counts, Defs, StatTables};
+use crate::exchange::{unit_ko, Prices};
+use crate::item::{dps_info, ParsedItem};
+use crate::net::{now, quote, Http, NetError, BASE};
+use crate::statdesc::StatDesc;
+use crate::watcher::Game;
+
+// ---------------- 옵션 문구 도우미 ----------------
+
+/// 옵션 문구에 붙는 롤 범위를 제거: '+37(36-45)%' → '+37%'.
+/// 괄호 안이 숫자·기호뿐일 때만 지우므로 설명용 괄호는 그대로 둔다.
+/// `re.sub(r"\s*\(\s*[\d.,\-–~ ]+\s*\)", "", text)`
+pub fn strip_ranges(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '(' {
+            if let Some(close) = chars[i + 1..].iter().position(|&c| c == ')') {
+                let inner = &chars[i + 1..i + 1 + close];
+                let ok = !inner.is_empty()
+                    && inner.iter().all(|&c| c.is_ascii_digit() || ".,-–~ ".contains(c) || c.is_whitespace())
+                    && inner.iter().any(|&c| c.is_ascii_digit() || ".,-–~ ".contains(c));
+                if ok {
+                    while out.last().is_some_and(|c| c.is_whitespace()) {
+                        out.pop(); // 괄호 앞 공백도 같이
+                    }
+                    i += close + 2;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.into_iter().collect()
+}
+
+const DEFENCE_WORDS: [&str; 3] = ["방어도", "회피", "에너지 보호막"];
+const WEAPON_PROP: &str = "초당 공격 횟수"; // 무기에만 나타나는 속성
+
+/// 이 옵션의 '(특정)' 변형이 이 아이템에 적용되는지.
+/// 방어 수치 옵션은 그 수치를 가진 경우만, 나머지는 무기일 때만 (방패의 '공격 속도'는 전역).
+fn local_applies(text: &str, props: &BTreeSet<String>) -> bool {
+    if props.is_empty() {
+        return false;
+    }
+    let defence: Vec<&str> = DEFENCE_WORDS.iter().copied().filter(|w| text.contains(w)).collect();
+    if !defence.is_empty() {
+        return defence.iter().any(|w| props.contains(*w));
+    }
+    props.contains(WEAPON_PROP)
+}
+
+/// 옵션 문구 → (스탯 id, 로컬 변형 여부, 부호 뒤집힘). 사전에 그대로 없으면 방향 낱말을 반대로
+/// (증가↔감소, 증폭↔감폭) 바꿔 한 번 더 찾는다 — 게임은 스탯 값이 음수면 반대 낱말로 보여 주는데
+/// 사전에는 한쪽 문구만 있는 옵션이 있다 ('플레이어에게 적용되는 중독 지속시간 24% 감소' ↔ 사전 '#% 증가',
+/// 반대로 사전엔 '감소'·'감폭'뿐인데 게임이 '증가'·'증폭'으로 보여 주는 것도). 이렇게 찾으면
+/// 거래소 값은 음수라 조건 방향도 뒤집어야 한다 (mod_filter).
+///
+/// 게임 데이터의 문구 틀(sd)이 있으면 그것부터: 그 줄이 어느 문장인지 찾고, 같은 항목의 문장들
+/// (그 문장 → 대표 문장 → 나머지)로 사전을 찾는다. 부호는 문구 틀의 negate가 정한다.
+/// 문구 틀로 못 찾으면 아래 기존 방법(원문·낱말 뒤집기·수량 빼기)으로.
+/// 문구로 스탯을 찾는다. 사전에 같은 문구가 번호 둘 이상이면(부여된 젬 '1레벨 무기력 보조 효과 적용'이
+/// 두 보조 젬) 문구만으로는 어느 것인지 모르니 나머지를 대안으로 붙인다 → 검색은 '그중 하나' (count 묶음).
+/// 하나를 골라 걸면 맞는 매물이 통째로 빠지거나 다른 물건이 잡힌다 (잘못된 연결).
+fn lookup_stat(
+    t: &StatTables,
+    text: &str,
+    use_local: bool,
+    props: Option<&BTreeSet<String>>,
+    sd: Option<&StatDesc>,
+) -> Option<Hit> {
+    let mut h = lookup_stat_one(t, text, use_local, props, sd)?;
+    add_dup_alts(t, &mut h);
+    Some(h)
+}
+
+/// 찾은 스탯의 문구가 사전에서 번호 둘 이상이면 나머지 번호를 대안으로 (어느 길로 찾았든)
+fn add_dup_alts(t: &StatTables, h: &mut Hit) {
+    let Some(tx) = t.text_of.get(&h.sid).filter(|tx| t.dup.contains(*tx)) else { return };
+    let mut others: Vec<&String> = t.text_of.iter().filter(|(id, x)| *x == tx && **id != h.sid).map(|(id, _)| id).collect();
+    others.sort();
+    for id in others {
+        if !h.alts.iter().any(|a| &a.0 == id) {
+            h.alts.push((id.clone(), h.negated, h.value));
+        }
+    }
+}
+
+fn lookup_stat_one(
+    t: &StatTables,
+    text: &str,
+    use_local: bool,
+    props: Option<&BTreeSet<String>>,
+    sd: Option<&StatDesc>,
+) -> Option<Hit> {
+    let hit = |sid: String, local: bool, negated: bool, value: Option<f64>| Some(Hit { sid, local, negated, value, alts: Vec::new() });
+    if let Some(sd) = sd {
+        // ① 줄 그대로 사전에 있으면 그것 (기존 대조의 첫 단계와 같다 — '공격의 비전 완력 150%'처럼 값마다 따로 있는 옵션)
+        if let Some((sid, local)) = lookup_exact(t, text, use_local, props) {
+            return hit(sid, local, false, None);
+        }
+        // ② 문구 틀 후보: 사전에 글자 그대로 → 숫자를 느슨하게 (고정 숫자가 같을 때만)
+        let cands = sd.candidates(&strip_ranges(text));
+        for (cand, negated, value) in &cands {
+            if let Some((sid, local)) = lookup_exact(t, cand, use_local, props) {
+                return hit(sid, local, *negated, *value);
+            }
+        }
+        for (cand, negated, value) in &cands {
+            if let Some((sid, local)) = lookup_table(t, cand, use_local, props) {
+                if t.text_of.get(&sid).is_some_and(|tx| same_fixed_numbers(tx, cand)) {
+                    return hit(sid, local, *negated, *value);
+                }
+            }
+        }
+    }
+    // ③ 기존 대조 (문구 틀이 없거나 문구 틀로 못 찾았을 때)
+    if let Some((sid, local)) = lookup_direct(t, text, use_local, props) {
+        return hit(sid, local, false, None);
+    }
+    let flipped = flip_direction(text);
+    if flipped != text {
+        if let Some((sid, local)) = lookup_direct(t, &flipped, use_local, props) {
+            return hit(sid, local, true, None);
+        }
+    }
+    None
+}
+
+/// 옵션 한 줄을 사전에서 찾은 결과
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hit {
+    pub sid: String,
+    /// 무기·방어구 전용 '(특정)' 변형
+    pub local: bool,
+    /// 거래소 값이 줄의 숫자와 부호가 반대 (줄은 '감소', 사전은 '증가')
+    pub negated: bool,
+    /// 줄에 숫자가 없어 문구 틀의 조건이 정한 거래소 값 ('항상 점화 유발' → 100, '요구사항 없음' → -100)
+    pub value: Option<f64>,
+    /// 같은 게임 문장을 가진 다른 스탯들 (번호, 부호 반대, 정해진 값) — 문장만으로는 못 가른다.
+    /// 있으면 '이 중 하나라도'(거래소 count 묶음)로 건다. 아이템 카테고리가 같이 걸리므로 지도면 지도 스탯이,
+    /// 장비면 장비 스탯이 저절로 맞는다
+    pub alts: Vec<(String, bool, Option<f64>)>,
+}
+
+/// 방향 낱말을 모두 반대로: 증가↔감소, 증폭↔감폭 (한 문구에 섞여 있어도 한 번에)
+fn flip_direction(text: &str) -> String {
+    const PAIRS: [(&str, &str); 4] = [("증가", "감소"), ("감소", "증가"), ("증폭", "감폭"), ("감폭", "증폭")];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    'outer: while !rest.is_empty() {
+        for (from, to) in PAIRS {
+            if let Some(r) = rest.strip_prefix(from) {
+                out.push_str(to);
+                rest = r;
+                continue 'outer;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
+/// 문구의 마지막 방향 낱말 (조건 설명에 아이템에 적힌 그대로 쓰려고)
+fn direction_word(text: &str) -> &'static str {
+    ["증가", "감소", "증폭", "감폭"]
+        .into_iter()
+        .filter_map(|w| text.rfind(w).map(|i| (i, w)))
+        .max_by_key(|(i, _)| *i)
+        .map(|(_, w)| w)
+        .unwrap_or("감소")
+}
+
+/// 계산한 거래소 번호: 게임 줄 → 한글 문장이 맞는 문구 틀 항목 → 그 항목 스탯 이름들로 계산한 번호
+/// (statdesc::trade_number — 게임이 Shift+Alt+클릭 검색에서 쓰는 번호). 문구 대조가 필요 없다: 번역 차이·겹치는
+/// 문구·로컬/전역·거래소 사전의 별칭이 같은 방식으로 풀린다. 그 구역 거래소 사전에 있는 번호만 쓴다.
+/// 여러 항목에 맞으면: 이 아이템에 로컬이 맞는 항목만 남기고(로컬/전역은 아이템 속성으로 가른다), 나머지는 고르지
+/// 않고 모두 alts로 함께 낸다 ('이동 방해 면역', 지도용/장비용 '플라스크 충전량'처럼 게임 문장이 같은 다른 스탯 —
+/// 쿼리는 그중 하나라도). 대표는 뒤집지 않은 문장인 항목 (조건 설명에 쓰인다).
+/// 못 찾으면 None (게임이 조립하는 문장 '결속됨: …'·'스킬 부여: …' 등은 문구 틀 항목이 없다 → 부르는 쪽이 문구 대조로).
+pub(crate) fn lookup_calc(
+    t: &StatTables,
+    text: &str,
+    use_local: bool,
+    props: Option<&BTreeSet<String>>,
+    sd: &StatDesc,
+) -> Option<Hit> {
+    if t.section.is_empty() {
+        return None;
+    }
+    let line = strip_ranges(text);
+    let local_ok = use_local && props.is_none_or(|p| local_applies(&line, p));
+    // ((로컬 안 맞음, 뒤집힌 문장), 번호, 로컬, 부호 반대, 정해진 값)
+    let mut cands: Vec<((bool, bool), String, bool, bool, Option<f64>)> = Vec::new();
+    for (d, v) in sd.matches(&line) {
+        let desc = sd.desc(d);
+        if desc.6 == 0 {
+            continue;
+        }
+        let sid = format!("{}.stat_{}", t.section, desc.6);
+        if !t.text_of.contains_key(&sid) {
+            continue; // 거래소에서 찾을 수 없는 스탯 (지난 콘텐츠 등)
+        }
+        let me = &desc.0[v as usize];
+        // 거래소 값은 거래소 문구의 문장 기준 — 그 번호의 한국 사전 문구와 같은 문장을 항목에서 찾는다
+        // (대표 문장 표시와 다를 수 있다: '장착된 젬의 점유 효율 #% 증가'는 negate 문장이 거래소 문구)
+        let trade_text = t.text_of.get(&sid).map(|s| loose_nums(s));
+        let Some(canon) = desc.0.iter().find(|l| trade_text.as_deref() == Some(loose_nums(&l.0).as_str())).or_else(|| desc.0.get(desc.1))
+        else {
+            continue;
+        };
+        let (negated, value) = if me.0.contains('#') {
+            // negate가 다르면 부호 반대. 같은데 다른 문장이면 값 범위의 부호로 ('정지 상태일 때 마나 재생 속도 #% 감소'는
+            // negate 없이 앞 문장('1|#')이 양수를 다 가져가 음수만 남는 문장)
+            let flipped = if me.1 != canon.1 {
+                true
+            } else if std::ptr::eq(me, canon) {
+                false
+            } else {
+                matches!((range_sign(&me.4, &desc.0), range_sign(&canon.4, &desc.0)), (Some(a), Some(b)) if a != b)
+            };
+            (flipped, None)
+        } else if canon.0.contains('#') {
+            // 숫자 없는 문장: 조건이 정한 값 — 변환 없는 스탯만 (canon.3이 있는 것). '1초마다 공허 충전'(밀리초)은 안 된다
+            match (me.2, canon.3) {
+                (Some(x), Some((lo, hi))) if !(lo >= 1.0 && x <= 0.0) && !(hi <= -1.0 && x >= 0.0) => (false, Some(if canon.1 { -x } else { x })),
+                (Some(_), Some(_)) => continue,
+                _ => (false, None),
+            }
+        } else {
+            (false, None)
+        };
+        cands.push(((desc.4 != local_ok, me.1 != canon.1), sid, desc.4, negated, value));
+    }
+    let best = cands.iter().map(|c| c.0 .0).min()?;
+    let mut top: Vec<_> = cands.into_iter().filter(|c| c.0 .0 == best).collect();
+    top.sort_by_key(|c| c.0 .1); // 뒤집지 않은 문장이 대표
+    let mut top = top.into_iter();
+    let (_, sid, local, negated, value) = top.next()?;
+    let mut alts: Vec<(String, bool, Option<f64>)> = Vec::new();
+    for c in top {
+        if c.1 != sid && !alts.iter().any(|a| a.0 == c.1) {
+            alts.push((c.1, c.3, c.4));
+        }
+    }
+    Some(Hit { sid, local, negated, value, alts })
+}
+
+/// 문장 조건(첫 스탯)의 값 부호: '1|#' → +, '#|-1' → -, '#'(전부)는 같은 항목의 다른 문장이 한쪽을 다 가져가면 반대쪽.
+/// 모르면 None
+fn range_sign(conds: &str, lines: &[crate::statdesc::Line]) -> Option<i8> {
+    let first = |c: &str| c.split_whitespace().next().unwrap_or("").to_string();
+    let sign = |c: &str| -> Option<i8> {
+        let (lo, hi) = c.split_once('|').unwrap_or((c, c));
+        let num = |s: &str| s.parse::<f64>().ok();
+        match (num(lo), num(hi)) {
+            (Some(l), _) if l >= 1.0 => Some(1),
+            (_, Some(h)) if h <= -1.0 => Some(-1),
+            _ => None,
+        }
+    };
+    let c = first(conds);
+    if let Some(s) = sign(&c) {
+        return Some(s);
+    }
+    if c == "#" {
+        // 다른 문장 중 '1|#'(양수 전부)나 '#|-1'(음수 전부)가 있으면 그 반대쪽
+        for l in lines {
+            match first(&l.4).as_str() {
+                "1|#" => return Some(-1),
+                "#|-1" => return Some(1),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// 영어 대응표: 게임 줄 → 한글 문장(문구 틀 항목) → 그 항목의 영어 문장 → 글로벌(영어) 거래소 사전 → 번호.
+/// 번호는 한국·글로벌 거래소가 같다. 영어 문구는 번역 차이가 없어 한글끼리 맞추는 것보다 고르게 맞는다.
+/// 로컬 여부는 항목의 스탯 이름(local_)으로 정한다 (한글 문장은 로컬·전역이 같아 문장으로는 못 가른다).
+/// 영어 문장 순서: 짝(같은 값 조건) → 스탯이 하나인 항목만 대표 문장·나머지. 스탯이 여럿이면 짝만 —
+/// '공격으로 출혈 유발 불가'의 영어 대표 문장은 다른 스탯('#% chance to cause Bleeding')이다.
+/// 못 찾으면 None (부르는 쪽이 한글 문구 틀 → 기존 대조로).
+pub(crate) fn lookup_en(
+    t: &StatTables,
+    en: &StatTables,
+    text: &str,
+    use_local: bool,
+    props: Option<&BTreeSet<String>>,
+    sd: &StatDesc,
+) -> Option<Hit> {
+    if let Some((sid, local)) = lookup_exact(t, text, use_local, props) {
+        return Some(Hit { sid, local, negated: false, value: None, alts: Vec::new() });
+    }
+    let line = strip_ranges(text);
+    let local_ok = use_local && props.is_none_or(|p| local_applies(&line, p));
+    let mut hits = sd.matches(&line);
+    // 같은 문장이 로컬·전역 항목 둘 다에 있다 → 이 아이템에 로컬이 맞으면 로컬 항목부터.
+    // 여러 항목에 맞으면 뒤집지 않은 문장인 항목부터 ('저주 효과 7% 증가'는 '증가' 스탯의 문장이자
+    // '감소' 스탯의 뒤집힌 문장이다 — 앞의 것이 자연스럽다)
+    hits.sort_by_key(|&(d, v)| (sd.desc(d).4 != local_ok, sd.desc(d).0[v as usize].1));
+    // 그 줄의 한글 문장이 한국 사전에 글자 그대로 있고 한 스탯에만 붙은 문구면 그것 — 영어 문구는 같은데
+    // 한국 문구로는 갈리는 스탯도 있다 ('적중 시 …'/'명중 시 … 적 위협'이 영어로는 같은 문구)
+    // (숫자 없는 문장이 숫자 있는 문장으로 넘어간 것도 — '적중 시 4초 동안 적 위협' → '적중 시 #%의 확률로 …')
+    for (cand, negated, value) in sd.candidates(&line) {
+        if cand.contains('#') && !t.dup.contains(&cand) {
+            if let Some((sid, local)) = lookup_exact(t, &cand, use_local, props) {
+                return Some(Hit { sid, local, negated, value, alts: Vec::new() });
+            }
+        }
+    }
+    for (d, v) in hits {
+        let desc = sd.desc(d);
+        let me = &desc.0[v as usize];
+        let me_has = me.0.contains('#');
+        let mut order: Vec<usize> = (0..desc.2.len()).filter(|&i| desc.2[i].4 == me.4).collect();
+        if desc.5 == 1 {
+            order.push(desc.3);
+            order.extend(0..desc.2.len());
+        }
+        let mut tried: HashSet<usize> = HashSet::new();
+        for i in order {
+            if !tried.insert(i) {
+                continue;
+            }
+            let Some(e) = desc.2.get(i) else { continue };
+            let (aligned, e_has) = (e.4 == me.4, e.0.contains('#'));
+            // (부호 반대, 정해진 값) — 넘어갈 수 없는 문장은 건너뛴다
+            let (negated, value) = match (aligned, me_has, e_has) {
+                (true, true, true) | (true, false, false) => (me.1 != e.1, None),
+                // 짝이 아닌 숫자 있는 문장으로는 부호가 뒤집힐 때만 (한글 문구 틀과 같은 규칙 — negate 없이
+                // 범위로만 '감소'를 고르는 항목은 기존 낱말 뒤집기에 맡긴다)
+                (false, true, true) if me.1 != e.1 => (true, None),
+                (_, false, true) => match (me.2, e.3) {
+                    (Some(v), Some((lo, hi))) if !(lo >= 1.0 && v <= 0.0) && !(hi <= -1.0 && v >= 0.0) => {
+                        (false, Some(if e.1 { -v } else { v }))
+                    }
+                    _ => continue,
+                },
+                _ => continue, // 숫자 있는 줄 → 숫자 없는 문장 / 짝 아닌 숫자 없는 문장끼리
+            };
+            let cand = &e.0;
+            // 글자 없는 문장('#' 하나)은 잇지 않는다 — 거래소 영어 사전에 문구가 '#'뿐인 항목이 있다(로아 깃털 루어)
+            if !cand.chars().any(char::is_alphabetic) {
+                continue;
+            }
+            // 스탯 이름이 local_이어도 거래소에 '(Local)' 판이 없으면 전역 번호뿐이다 (POE2 주얼 '반경 내 소형
+            // 패시브 스킬이 …'의 일부가 local_ 스탯) — 그때는 전역으로 찾는다
+            let local = desc.4
+                .then(|| en.local.get(cand).or_else(|| en.local.get(&norm_nums(cand))).or_else(|| en.local.get(&loose_nums(cand))))
+                .flatten();
+            if local.is_some() && !local_ok {
+                continue;
+            }
+            let found = local
+                .or_else(|| en.raw.get(cand))
+                .or_else(|| en.norm.get(&norm_nums(cand)))
+                .or_else(|| en.norm.get(&loose_nums(cand)));
+            let Some(sid) = found else { continue };
+            // 고정 숫자가 다르면 다른 옵션 ('per 10 Strength' ≠ 'per 16 Strength'), 한국 사전에 없는 번호는 못 쓴다
+            if !en.text_of.get(sid).is_some_and(|tx| same_fixed_numbers(tx, cand)) || !t.text_of.contains_key(sid) {
+                continue;
+            }
+            return Some(Hit { sid: sid.clone(), local: local.is_some(), negated, value, alts: Vec::new() });
+        }
+    }
+    None
+}
+
+/// 글자 그대로만 (원문, 롤 범위 뗀 꼴)
+fn lookup_exact(t: &StatTables, text: &str, use_local: bool, props: Option<&BTreeSet<String>>) -> Option<(String, bool)> {
+    for cand in [text.to_string(), strip_ranges(text)] {
+        if use_local && !t.local.is_empty() && props.is_none_or(|p| local_applies(&cand, p)) {
+            if let Some(s) = t.local.get(&cand) {
+                return Some((s.clone(), true));
+            }
+        }
+        if let Some(s) = t.raw.get(&cand) {
+            return Some((s.clone(), false));
+        }
+    }
+    None
+}
+
+/// 사전 문구와 후보 문구의 고정 숫자가 같은가: 사전의 '#'은 무엇과도 맞고, 사전의 고정 숫자는 후보에도
+/// 같은 숫자로 있어야 한다 ('힘 16당' ≠ '힘 10당'). 부호(+/-)는 보지 않는다.
+fn same_fixed_numbers(trade: &str, cand: &str) -> bool {
+    #[derive(PartialEq)]
+    enum T {
+        Hash,
+        Num(String),
+        Ch(char),
+    }
+    fn toks(s: &str) -> Vec<T> {
+        let c: Vec<char> = s.chars().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < c.len() {
+            let numlike = |k: usize| c.get(k).is_some_and(|x| x.is_ascii_digit() || *x == '#');
+            if (c[i] == '+' || c[i] == '-') && numlike(i + 1) {
+                i += 1;
+                continue;
+            }
+            if c[i] == '#' {
+                out.push(T::Hash);
+                i += 1;
+            } else if c[i].is_ascii_digit() {
+                let st = i;
+                while i < c.len() && (c[i].is_ascii_digit() || c[i] == '.' || c[i] == ',') {
+                    if (c[i] == '.' || c[i] == ',') && !c.get(i + 1).is_some_and(|x| x.is_ascii_digit()) {
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push(T::Num(c[st..i].iter().collect()));
+            } else {
+                out.push(T::Ch(c[i]));
+                i += 1;
+            }
+        }
+        out
+    }
+    let (a, b) = (toks(trade), toks(cand));
+    a.len() == b.len()
+        && a.iter().zip(&b).all(|(x, y)| match (x, y) {
+            (T::Hash, T::Hash | T::Num(_)) => true,
+            (T::Num(p), T::Num(q)) => p == q,
+            (T::Ch(p), T::Ch(q)) => p == q,
+            _ => false,
+        })
+}
+
+/// 사전 모양 문구(문구 틀에서 온 것) → (스탯 id, 로컬 변형 여부). 원문 → 숫자 정규화 → 부호 뗀 꼴.
+fn lookup_table(t: &StatTables, cand: &str, use_local: bool, props: Option<&BTreeSet<String>>) -> Option<(String, bool)> {
+    if use_local && !t.local.is_empty() && props.is_none_or(|p| local_applies(cand, p)) {
+        let sid = t.local.get(cand).or_else(|| t.local.get(&norm_nums(cand))).or_else(|| t.local.get(&loose_nums(cand)));
+        if let Some(s) = sid {
+            return Some((s.clone(), true));
+        }
+    }
+    t.raw.get(cand).or_else(|| t.norm.get(&norm_nums(cand))).or_else(|| t.norm.get(&loose_nums(cand))).map(|s| (s.clone(), false))
+}
+
+/// 옵션 문구 → (스탯 id, 로컬 변형 여부). 원문 → 롤 범위 제거 → 숫자 정규화 순으로 대조한다.
+/// props=None이면 속성 검사 없이 로컬 우선.
+fn lookup_direct(t: &StatTables, text: &str, use_local: bool, props: Option<&BTreeSet<String>>) -> Option<(String, bool)> {
+    for cand in [text.to_string(), strip_ranges(text)] {
+        if use_local && !t.local.is_empty() && props.is_none_or(|p| local_applies(&cand, p)) {
+            let sid = t.local.get(&cand).or_else(|| t.local.get(&norm_nums(&cand))).or_else(|| t.local.get(&loose_nums(&cand)));
+            if let Some(s) = sid {
+                return Some((s.clone(), true));
+            }
+        }
+        let sid = t.raw.get(&cand).or_else(|| t.norm.get(&norm_nums(&cand))).or_else(|| t.norm.get(&loose_nums(&cand)));
+        if let Some(s) = sid {
+            return Some((s.clone(), false));
+        }
+    }
+    // 마지막으로 수량 표현을 빼고 ('지역에 추가 금고 25개 존재' ↔ 사전의 '지역에 추가 금고 존재')
+    t.nocount.get(&strip_counts(&strip_ranges(text))).map(|s| (s.clone(), false))
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Variant {
+    Auto,
+    Local,
+    Global,
+}
+
+/// 계산한 번호와 문구 대조 결과 합치기. 고르지 않는다:
+/// - 같은 번호면 그 번호. 부호·값은 문구 대조 쪽 (실검색으로 맞춰 온 규칙 — 감소 낱말 뒤집기, '항상' 100 등)
+/// - 다르면 둘 다 후보로 ('이 중 하나라도'). 계산한 번호가 거래소 사전에 있어도 실제로는 안 쓰이는 경우가 있고
+///   (POE2 '무작위 성소 버프', POE1 장착 젬 보조 효과는 거래소가 indexable_support 번호로 색인 — 실매물 0 대 141),
+///   문구 대조가 틀린 경우도 있다(반지 '물리 피해 증가'가 무기 로컬 번호로 — 실매물 0 대 1715). 같이 걸리는
+///   아이템 카테고리가 실제로 쓰이는 번호를 남긴다. 2026-12-01 실검색.
+pub(crate) fn combine_hits(calc: Option<Hit>, text: Option<Hit>) -> Option<Hit> {
+    match (calc, text) {
+        (Some(c), Some(h)) if h.sid == c.sid => {
+            Some(Hit { sid: c.sid, local: c.local, negated: h.negated, value: h.value, alts: c.alts })
+        }
+        (Some(mut c), Some(h)) => {
+            if let Some(a) = c.alts.iter_mut().find(|a| a.0 == h.sid) {
+                (a.1, a.2) = (h.negated, h.value);
+            } else {
+                c.alts.push((h.sid, h.negated, h.value));
+            }
+            Some(c)
+        }
+        (Some(c), None) => Some(c),
+        (None, h) => h,
+    }
+}
+
+/// 옵션 줄들 → ([(스탯 id, 표시 텍스트, 로컬 여부, 부호 뒤집힘, 정해진 값)], 사전에 없는 줄들).
+/// 스탯 한 개가 여러 줄인 경우(시타델 고정 속성 등)가 있어 길게부터 묶어 대조한다.
+#[allow(clippy::type_complexity)]
+fn match_mods(
+    defs: &Defs,
+    section: &str,
+    lines: &[String],
+    props: &BTreeSet<String>,
+    variant: Variant,
+    sd: Option<&StatDesc>,
+    en: Option<&HashMap<String, StatTables>>,
+) -> (Vec<(String, String, bool, bool, Option<f64>, Vec<(String, bool, Option<f64>)>)>, Vec<String>) {
+    let Some(t) = defs.stats.get(section) else { return (Vec::new(), lines.to_vec()) };
+    let en = en.and_then(|m| m.get(section));
+    let mut missed: Vec<String> = Vec::new();
+    let use_local = variant != Variant::Global;
+    let props = if variant == Variant::Local { None } else { Some(props) };
+    let mut out: Vec<(String, String, bool, bool, Option<f64>, Vec<(String, bool, Option<f64>)>)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let mut matched = false;
+        for len in (1..=3.min(lines.len() - i)).rev() {
+            let cand = lines[i..i + len].join("\n");
+            // 번호는 계산한 것이 먼저 (문구 틀 항목이 없으면 영어 대응표 → 한글 문구 틀·기존 대조)
+            let calc = sd.and_then(|sd| lookup_calc(t, &cand, use_local, props, sd));
+            let text = match (sd, en) {
+                (Some(sd), Some(en)) => lookup_en(t, en, &cand, use_local, props, sd),
+                _ => None,
+            }
+            .or_else(|| lookup_stat(t, &cand, use_local, props, sd));
+            let mut found = combine_hits(calc, text);
+            if let Some(h) = found.as_mut() {
+                add_dup_alts(t, h);
+            }
+            if let Some(h) = found {
+                if !seen.contains(&h.sid) {
+                    seen.insert(h.sid.clone());
+                    out.push((h.sid, lines[i].clone(), h.local, h.negated, h.value, h.alts));
+                }
+                // 이미 건 스탯과 같은 줄도 대조는 된 것 — 못 찾은 줄로 치지 않는다
+                i += len;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            missed.push(lines[i].clone());
+            i += 1;
+        }
+    }
+    (out, missed)
+}
+
+// ---------------- 카테고리 ----------------
+
+/// 아이템 종류 → (카테고리 옵션 id, 표시 이름).
+fn category_of(defs: &Defs, item_class: &str) -> Option<(String, String)> {
+    if item_class.is_empty() {
+        return None;
+    }
+    let flat = item_class.replace(' ', "");
+    // 종류 이름이 그대로 카테고리인 경우 (앞 수식어를 떼며 다시: 특수 플라스크 → 플라스크)
+    let tokens: Vec<&str> = item_class.split_whitespace().collect();
+    let mut exact = None;
+    for k in 0..tokens.len() {
+        if let Some(c) = defs.category_by_flat(&tokens[k..].concat()) {
+            exact = Some((c.0.to_string(), c.1.to_string()));
+            break;
+        }
+    }
+    // 묶음 카테고리('임의의 X' / '모든 X') 중 X가 종류 이름의 끝과 맞는 가장 긴 것
+    let mut umbrella: Option<(usize, (String, String))> = None;
+    for (name, id, text) in &defs.categories {
+        for prefix in ["임의의", "모든"] {
+            if let Some(family) = name.strip_prefix(prefix) {
+                let n = family.chars().count();
+                if !family.is_empty() && flat.ends_with(family) && umbrella.as_ref().is_none_or(|u| n > u.0) {
+                    umbrella = Some((n, (id.clone(), text.clone())));
+                }
+            }
+        }
+    }
+    let umbrella = umbrella.map(|u| u.1);
+    // 무기는 하위 종류를 묶음으로 올린다 (전쟁지팡이 → 임의의 지팡이)
+    if exact.as_ref().is_some_and(|e| e.0.starts_with("weapon.")) && umbrella.is_some() {
+        return umbrella;
+    }
+    exact.or(umbrella)
+}
+
+/// 아이템 → 거래소 카테고리. POE2는 종류와 카테고리 이름이 다를 때가 있어('쇠뇌'인데 '석궁')
+/// 종류로 못 찾으면 베이스 이름으로 한 번 더.
+/// 게임 데이터의 아이템 종류 id(영어)로 거래소 카테고리를 찾는다 — 한글 이름이 번역 차이로 안 맞을 때
+/// ('쇠뇌'(Crossbow) ↔ 거래소 '석궁' weapon.crossbow). 카테고리 id의 끝 마디와: 같다 → 종류 id가 그걸로
+/// 끝난다('SmallRelic' → sanctum.relic) → 그걸로 시작한다('UltimatumKey' → map.ultimatum). 4글자 이상, 긴 것 먼저.
+/// 부분 일치는 하위 카테고리(id에 '.')만, 여러 종류에 두루 붙는 낱말(base·fragment)은 빼고 —
+/// 'UniqueShardBase'가 jewel.base로, 'UniqueFragment'(고유 조각)가 map.fragment로 가던 것.
+pub fn category_by_class_id(defs: &Defs, class_id: &str) -> Option<(String, String)> {
+    const GENERIC: [&str; 2] = ["base", "fragment"];
+    let k = class_id.to_ascii_lowercase().replace([' ', '_'], "");
+    let seg = |id: &str| id.rsplit('.').next().unwrap_or(id).to_string();
+    if let Some(c) = defs.categories.iter().find(|c| seg(&c.1) == k) {
+        return Some((c.1.clone(), c.2.clone()));
+    }
+    defs.categories
+        .iter()
+        .filter(|c| c.1.contains('.'))
+        .map(|c| (seg(&c.1), c))
+        .filter(|(s, _)| !GENERIC.iter().any(|g| s.contains(g)))
+        .filter(|(s, _)| s.len() >= 4 && (k.ends_with(s.as_str()) || k.starts_with(s.as_str())))
+        .max_by_key(|(s, _)| s.len())
+        .map(|(_, c)| (c.1.clone(), c.2.clone()))
+}
+
+pub fn item_category(defs: &Defs, item: &ParsedItem) -> Option<(String, String)> {
+    let by_class = category_of(defs, &item.item_class).or_else(|| {
+        let id = crate::labels::get(item.game).item_classes.get(&item.item_class).cloned()?;
+        category_by_class_id(defs, &id)
+    });
+    // 마법 아이템은 베이스 줄이 없고 이름에 섞여 있다('OO의 중형 스킬 군 주얼') → 이름에서 뽑은 베이스
+    let base = base_of(defs, item);
+    // 스킬 군 주얼은 아이템 종류가 그냥 '주얼'이라 종류로 찾으면 '모든 주얼'이 된다 (일반·심연·
+    // 대중소 군 주얼이 다 섞인다). 종류가 최상위 묶음일 때 베이스로 더 좁은 카테고리가 나오면 그것.
+    if let Some((id, _)) = &by_class {
+        if !id.contains('.') {
+            if let Some(narrow) = category_of(defs, &base).filter(|c| c.0.starts_with(&format!("{id}."))) {
+                return Some(narrow);
+            }
+        }
+    }
+    by_class.or_else(|| category_of(defs, &base))
+}
+
+/// 카테고리 → 한 단계 위 묶음. 무기는 한손/양손, 나머지는 상위 그룹(모든 방어구 등).
+fn group_category(defs: &Defs, cat_id: &str) -> Option<(String, String)> {
+    if cat_id.starts_with("weapon") {
+        return hand_category(defs, cat_id);
+    }
+    let parent = cat_id.split('.').next().unwrap_or(cat_id);
+    if parent == cat_id {
+        return None; // 이미 최상위 (플라스크, 지도 …)
+    }
+    defs.categories.iter().find(|c| c.1 == parent).map(|c| (c.1.clone(), c.2.clone()))
+}
+
+/// 무기 카테고리 → 한 단계 위 묶음. 게임마다 거래소 묶음이 다르다:
+/// POE1 '한손 무기'(weapon.one)·'양손 근접 무기', POE2 '임의의 한손/양손 근접 무기'·'임의의 원거리 무기'·
+/// '임의의 시전자 무기'. 거래소에 그 묶음이 없으면 None (POE1 활·낚싯대 등).
+fn hand_category(defs: &Defs, weapon_cat_id: &str) -> Option<(String, String)> {
+    let tail = weapon_cat_id.rsplit('.').next().unwrap_or("");
+    let has = |id: &str| defs.categories.iter().any(|c| c.1 == id);
+    let find = |id: &str| defs.categories.iter().find(|c| c.1 == id).map(|c| (c.1.clone(), c.2.clone()));
+    match tail {
+        "rod" => None,
+        // POE2 덫은 양손 무기지만 근접인지 원거리인지 아직 모른다 (거래소에 묶음이 생기면 다시 본다)
+        t if t.contains("trap") => None,
+        "bow" | "crossbow" => find("weapon.ranged"), // POE2만 있다
+        // POE2 지팡이·마법봉·셉터는 시전자 무기 (POE1 지팡이는 양손 근접 — 아래로)
+        "wand" | "sceptre" | "staff" if has("weapon.caster") => find("weapon.caster"),
+        t if t.starts_with("two") || t.contains("staff") || t == "talisman" => {
+            // 거래소엔 '양손 무기'가 따로 없고 '양손 근접 무기'뿐인데, 여기 오는 무기는 모두 근접이다
+            find("weapon.twomelee").map(|c| (c.0, "양손 무기".to_string()))
+        }
+        _ => find("weapon.one").or_else(|| find("weapon.onemelee")),
+    }
+}
+
+/// 마법 아이템처럼 이름에 접두/접미어가 섞인 경우 베이스만 (이름에 들어 있는 가장 긴 베이스)
+fn resolve_base(defs: &Defs, name: &str) -> Option<String> {
+    defs.types_by_len.iter().find(|b| name.contains(b.as_str())).cloned()
+}
+
+/// 젬 표시 이름 → (검색용 type, discriminator). 변성 젬은 {type: 기본 젬, text: 변성 이름, disc}.
+fn resolve_gem(defs: &Defs, name: &str) -> Option<(String, Option<String>)> {
+    let gems: Vec<_> = defs.items.iter().filter(|c| c.id == "gem").collect();
+    let cats: Vec<_> = if gems.is_empty() { defs.items.iter().collect() } else { gems };
+    for c in cats {
+        for e in &c.entries {
+            if e.text.as_deref() == Some(name) || (e.type_ == name && e.text.is_none()) {
+                let t = if e.type_.is_empty() { name.to_string() } else { e.type_.clone() };
+                return Some((t, e.disc.clone()));
+            }
+        }
+    }
+    None
+}
+
+/// 용병 소환장의 빌드 → (type, discriminator, 표시 이름). 거래소는 빌드마다 따로 색인한다
+/// ({type: 'MiscScionWandAttacks', text: '용병 소환장 (역학술사)', disc: 'mercenary_warrant'}).
+/// '악명 높은' 용병은 'X Noble' 항목 — 빌드 줄에 없으면 이름·용병 이름 줄에서 찾는다.
+fn warrant_type(defs: &Defs, item: &ParsedItem) -> Option<(String, String, String)> {
+    if item.merc_build.is_empty() {
+        return None;
+    }
+    const NOBLE: &str = "악명 높은";
+    let head = item.sections.iter().take(2).flatten().any(|l| l.contains(NOBLE));
+    let mut wanted = vec![format!("용병 소환장 ({})", item.merc_build)];
+    if head && !item.merc_build.contains(NOBLE) {
+        wanted.insert(0, format!("용병 소환장 ({NOBLE} {})", item.merc_build));
+    }
+    for w in &wanted {
+        for c in &defs.items {
+            for e in &c.entries {
+                if e.text.as_deref() == Some(w.as_str()) {
+                    if let Some(d) = &e.disc {
+                        return Some((e.type_.clone(), d.clone(), w.clone()));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 용병 보조 줄 → 거래소 문구: '상위 효과 범위 증가 (등급: 3)' → '상위 효과 범위 증가 (3등급)'
+fn merc_stat_text(line: &str) -> String {
+    if let Some(head) = line.strip_suffix(')') {
+        if let Some((name, grade)) = head.rsplit_once("(등급:") {
+            let grade = grade.trim();
+            if !grade.is_empty() && grade.chars().all(|c| c.is_ascii_digit()) {
+                return format!("{} ({grade}등급)", name.trim_end());
+            }
+        }
+    }
+    line.to_string()
+}
+
+fn is_merc_support(line: &str) -> bool {
+    merc_stat_text(line) != line
+}
+
+/// 검색에 쓸 베이스 이름. 마법 아이템과 희귀도 없는 신규 아이템은 이름에서 베이스를 뽑는다.
+pub fn base_of(defs: &Defs, item: &ParsedItem) -> String {
+    if !item.base_type.is_empty() {
+        return item.base_type.clone();
+    }
+    if item.rarity == "마법" || item.rarity.is_empty() {
+        return resolve_base(defs, &item.name).unwrap_or_else(|| item.name.clone());
+    }
+    item.name.clone()
+}
+
+// ---------------- 고를 수 있는 옵션 ----------------
+
+/// (키, 표시 이름, 기본 선택)
+pub type Opt = (String, String, bool);
+
+pub fn available_options(item: &ParsedItem) -> Vec<Opt> {
+    let mut opts = Vec::new();
+    if item.rarity == "고유" {
+        return opts; // 이름으로 특정되므로 위쪽 옵션이 없다
+    }
+    if item.rarity == "젬" {
+        opts.push(("base".into(), "젬 이름".into(), true));
+        if let Some(l) = item.gem_level {
+            opts.push(("gem_level".into(), format!("젬 레벨 {l}+"), true));
+        }
+        if let Some(q) = item.gem_quality {
+            opts.push(("gem_quality".into(), format!("퀄리티 {q}%+"), true));
+        }
+        return opts;
+    }
+    let base_label = if matches!(item.rarity.as_str(), "마법" | "희귀" | "일반" | "") || !item.base_type.is_empty() {
+        "베이스"
+    } else {
+        "이름"
+    };
+    opts.push(("base".into(), base_label.into(), true));
+    if let Some(l) = item.item_level {
+        let what = if item.merc_build.is_empty() { "아이템 레벨" } else { "용병 레벨" };
+        opts.push(("ilvl".into(), format!("{what} {l}+"), false));
+    }
+    if item.max_links >= 5 {
+        opts.push(("links".into(), format!("연결된 홈 {}+", item.max_links), false)); // 4링크 이하는 가격과 무관
+    }
+    opts
+}
+
+/// 검색 범위 (하나만): 베이스 / 같은 카테고리 / 상위 묶음. 기본은 '들어가는 칸' 기준 —
+/// 장비는 같은 부위, 일반 주얼은 카테고리가 곧 '모든 주얼', 심연·스킬 군 주얼은 자기 종류.
+/// 플라스크·팅크·호신부는 베이스가 곧 효과라 베이스, 장비가 아닌 것(지도 등)도 베이스.
+pub fn scope_options(defs: &Defs, item: &ParsedItem) -> Vec<Opt> {
+    if item.rarity == "고유" || item.rarity == "젬" {
+        return Vec::new();
+    }
+    if !item.merc_build.is_empty() {
+        // 용병 소환장: 같은 빌드 / 빌드 무관 (카테고리 '지도 조각'은 쓸모가 없다)
+        let base = base_of(defs, item);
+        return vec![
+            ("base".into(), format!("빌드: {}", item.merc_build), true),
+            ("cat".into(), format!("모든 {base}"), false),
+        ];
+    }
+    let Some(cat) = item_category(defs, item) else { return Vec::new() };
+    let group = group_category(defs, &cat.0);
+    let top = cat.0.split('.').next().unwrap_or("");
+    let slot_gear = matches!(top, "weapon" | "armour" | "accessory" | "jewel" | "heistequipment");
+    // 스킬 군 주얼은 크기(대형/중형/소형)가 곧 물건이라 베이스로 찾는다 — 카테고리면 크기가 섞인다
+    let default = if slot_gear && cat.0 != "jewel.cluster" { "cat" } else { "base" };
+    let mut out = vec![("base".to_string(), "베이스".to_string(), default == "base"), ("cat".to_string(), cat.1, default == "cat")];
+    if let Some(g) = group {
+        out.push(("hand".into(), g.1, default == "hand"));
+    }
+    out
+}
+
+/// 소수 첫째 자리로 반올림 — 파이썬 round(x, 1)과 같게: 실제 이진 값 기준, 딱 절반이면 짝수 쪽.
+/// (x*10을 반올림하면 곱하는 순간 오차가 사라져 401.05 → 401.0이 된다. 파이썬은 401.1)
+fn round1(x: f64) -> f64 {
+    format!("{x:.1}").parse().unwrap_or(x)
+}
+
+/// 무기의 DPS 검색 기준값 → (필터 키, 긴 이름, 짧은 이름, 값). 20퀄 환산값을 쓰고,
+/// 합계가 물리와 같으면(원소·카오스 없음) 물리만.
+pub fn dps_targets(item: &ParsedItem) -> Vec<(&'static str, &'static str, &'static str, f64)> {
+    let Some(d) = dps_info(item) else { return Vec::new() };
+    let dps = d.q20_dps.unwrap_or(d.dps);
+    let pdps = d.q20_pdps.unwrap_or(d.pdps);
+    let r1 = round1;
+    let mut out = Vec::new();
+    if dps != 0.0 && r1(dps) != r1(pdps) {
+        out.push(("dps", "DPS", "DPS", dps));
+    }
+    if pdps != 0.0 {
+        out.push(("pdps", "물리 DPS", "물리", pdps));
+    }
+    if d.edps != 0.0 {
+        out.push(("edps", "원소 DPS", "원소", d.edps));
+    }
+    // 타격당 피해는 옵션 창 위쪽 참고 줄(dps_lines)에 보여 주기만 한다 — 검색 조건으로는 쓰지 않는다
+    // (사용자 요청, 2026-11-29)
+    out
+}
+
+/// 방어 수치 검색 기준값 → (필터 키, 이름, 값, 20퀄 환산했나).
+/// 거래소는 방어 수치를 20퀄 기준으로 갖고 있고, 환산은 단순 곱셈이다: 지금 값 × 1.20 / (1 + 퀄/100)
+/// (게임에선 퀄리티가 로컬 % 증가와 더해지지만 거래소는 그걸 따지지 않는다).
+/// 2026-11-30 실검색(퀄 5 이하 희귀 갑옷, 방어도 범위): 단순 곱셈이 POE1 20/20·POE2 10/10 맞고, 로컬 증가를
+/// 더해 계산하면 3개가 범위 밖('방어도 및 에너지 보호막 40% 증가' 808 → 891, 거래소는 923으로 걸었다).
+/// 타락: POE1은 타락도 환산(10/10), POE2는 환산하지 않는다(적힌 값 448·460·437·414가 그대로 400~460에 걸림).
+/// 지금 값이 이미 내림된 수라 환산값도 내림한다 (이 아이템 자신이 조건에서 빠지지 않게).
+pub fn defence_targets(item: &ParsedItem) -> Vec<(&'static str, &'static str, f64, bool)> {
+    let vals = [("ar", "방어도", item.armour), ("ev", "회피", item.evasion), ("es", "에너지 보호막", item.energy_shield)];
+    let scale = item.quality < 20 && !(item.game == Game::Poe2 && item.corrupted);
+    let q = item.quality as f64;
+    vals.iter()
+        .filter_map(|&(key, label, v)| {
+            let v = v.filter(|x| *x > 0.0)?;
+            let v = if scale { (v * 120.0 / (100.0 + q) + 1e-9).floor() } else { v };
+            Some((key, label, v, scale))
+        })
+        .collect()
+}
+
+pub fn defence_options(item: &ParsedItem) -> Vec<Opt> {
+    defence_targets(item)
+        .into_iter()
+        .map(|(k, label, v, q20)| (k.to_string(), format!("{label} {}+{}", comma0(v), if q20 { " (20퀄)" } else { "" }), false))
+        .collect()
+}
+
+pub fn dps_options(item: &ParsedItem) -> Vec<Opt> {
+    dps_targets(item).into_iter().map(|(k, _, short, v)| (k.to_string(), format!("{short} {}", comma1(v)), false)).collect()
+}
+
+/// 옵션 문구 (자르지 않는다 — 긴 문구는 화면이 줄바꿈한다)
+fn mod_label(group: &[String]) -> String {
+    group.iter().map(|t| strip_ranges(t)).collect::<Vec<_>>().join("\n")
+}
+
+/// 옵션 묶음에서 표식 줄('작열의 총주교 아이템' 등)을 걸러낸다 → (옵션 묶음들, [(필터, 문구)])
+/// 파서가 어디에도 담지 못한 줄과 거래소에 없는 꼬리표가 붙은 줄을 가린 것
+#[derive(Default)]
+pub struct Loose {
+    /// '스킬 부여: 14레벨 충격장' (뒤 '(최대 레벨 18)'을 뗀 것) — 거래소 skill 구역
+    pub skill: Vec<String>,
+    /// 머리말 없는 복사의 일반 옵션 (문구 틀이 아는 옵션 문장)
+    pub explicit: Vec<String>,
+    /// 머리말이 있는 복사인데 머리말·꼬리표 없이 남은 옵션 문장 — 어느 구역인지 모른다. 검색에 쓰지 않고
+    /// 보여만 준다 (새 표시가 나오면 바로 드러나게)
+    pub unknown: Vec<String>,
+}
+
+/// 줄 끝 괄호 하나를 뗀다: '스킬 부여: 14레벨 충격장 (최대 레벨 18)' → '스킬 부여: 14레벨 충격장'
+fn strip_paren_tail(s: &str) -> &str {
+    match s.strip_suffix(')').and_then(|b| b.rfind(" (")) {
+        Some(i) => s[..i].trim_end(),
+        None => s,
+    }
+}
+
+pub fn classify_loose(defs: &Defs, item: &ParsedItem, sd: Option<&StatDesc>) -> Loose {
+    let mut out = Loose::default();
+    if item.rarity == "젬" {
+        return out; // 젬 설명 줄은 스킬 수치다 (옵션이 아니다)
+    }
+    let lines = item
+        .loose_lines
+        .iter()
+        .cloned()
+        .chain(item.tagged_mods.iter().filter(|(tag, _)| !defs.stats.contains_key(tag)).map(|(_, l)| l.clone()));
+    for line in lines {
+        if defs.flags.contains_key(line.trim()) {
+            continue;
+        }
+        if let Some(t) = defs.stats.get("skill") {
+            let bare = strip_paren_tail(&line);
+            if let Some(c) = [line.as_str(), bare].into_iter().find(|c| lookup_stat(t, c, false, None, None).is_some()) {
+                out.skill.push(c.to_string());
+                continue;
+            }
+        }
+        // '몬스터 레벨: 83' 같은 속성 줄은 문구 틀에 비슷한 문장이 있어도 옵션이 아니다
+        if crate::item::is_prop_line(&line) {
+            continue;
+        }
+        let known = match sd {
+            Some(sd) => !sd.matches(&strip_ranges(&line)).is_empty(),
+            None => defs.stats.get("explicit").is_some_and(|t| lookup_exact(t, &line, false, None).is_some()),
+        };
+        if known {
+            if item.has_headers {
+                out.unknown.push(line);
+            } else {
+                out.explicit.push(line);
+            }
+        }
+    }
+    out
+}
+
+/// 꼬리표 → 오버레이 구역 종류 / 조건 설명 이름
+fn tag_kind(tag: &str) -> (&'static str, &'static str) {
+    match tag {
+        "rune" => ("rune", "룬"),
+        "crafted" => ("crafted", "제작 옵션"),
+        "imbued" => ("imbued", "부여된 보조"),
+        _ => ("tagged", "기타 옵션"),
+    }
+}
+
+fn split_flags(defs: &Defs, item: &ParsedItem, sd: Option<&StatDesc>) -> (Vec<Vec<String>>, Vec<(String, String)>) {
+    let mut flags: Vec<(String, String)> = Vec::new();
+    let mut note = |line: &str| -> bool {
+        let Some((kind, id)) = defs.flags.get(line.trim()) else { return false };
+        let entry = (format!("{kind}:{id}"), line.trim().to_string());
+        if !flags.contains(&entry) {
+            flags.push(entry);
+        }
+        true
+    };
+    let mut groups = Vec::new();
+    // 머리말 없는 복사는 일반 옵션이 머리말 없이 온다 → 문구 틀이 아는 줄을 한 줄씩
+    let plain: Vec<Vec<String>> = if item.has_headers {
+        Vec::new()
+    } else {
+        classify_loose(defs, item, sd).explicit.into_iter().map(|l| vec![l]).collect()
+    };
+    for g in item.explicit_groups.iter().chain(&plain) {
+        let kept: Vec<String> = g.iter().filter(|l| !note(l)).cloned().collect();
+        if !kept.is_empty() {
+            groups.push(kept);
+        }
+    }
+    for line in item.raw.lines() {
+        note(line); // 표식만 따로 적힌 구획도 있다
+    }
+    (groups, flags)
+}
+
+/// 인챈트 줄을 실제 옵션 단위로 묶는다. 군 주얼 인챈트처럼 한 옵션이 두 줄인 경우가 있어
+/// 사전에 있는 조합을 길게부터 맞춘다 (한 줄짜리는 사전에 없어도 남긴다).
+fn enchant_groups(defs: &Defs, item: &ParsedItem, sd: Option<&StatDesc>) -> Vec<String> {
+    let lines = &item.enchant_mods;
+    let empty = StatTables::default();
+    let t = defs.stats.get("enchant").unwrap_or(&empty);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        for len in (1..=3.min(lines.len() - i)).rev() {
+            let cand = lines[i..i + len].join("\n");
+            if len == 1 || lookup_stat(t, &cand, false, None, sd).is_some() {
+                out.push(cand);
+                i += len;
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 아이템이 실제로 가진 옵션 → (키, 표시 문구, 기본 선택, 종류)
+pub fn mod_options(defs: &Defs, item: &ParsedItem) -> Vec<(String, String, bool, &'static str)> {
+    mod_options_with(defs, item, crate::statdesc::get(item.game).as_deref())
+}
+
+pub fn mod_options_with(defs: &Defs, item: &ParsedItem, sd: Option<&StatDesc>) -> Vec<(String, String, bool, &'static str)> {
+    let mut out = Vec::new();
+    // 삿된/바알 고유 속성은 기본 체크 (그 아이템의 값을 정하는 옵션)
+    let marked = |text: &str| item.marked.iter().any(|m| m == text);
+    for (i, line) in enchant_groups(defs, item, sd).iter().enumerate() {
+        let on = line.lines().any(marked);
+        out.push((format!("emod:{i}"), mod_label(std::slice::from_ref(line)), on, "enchant"));
+    }
+    for (i, line) in item.implicit_mods.iter().enumerate() {
+        out.push((format!("imod:{i}"), mod_label(std::slice::from_ref(line)), marked(line), "implicit"));
+    }
+    let loose = classify_loose(defs, item, sd);
+    for (i, line) in loose.skill.iter().enumerate() {
+        out.push((format!("skill:{i}"), line.clone(), false, "skill"));
+    }
+    // 꼬리표 옵션(룬 …)은 게임 화면처럼 고정 속성과 일반 옵션 사이에. 거래소에 없는 꼬리표는 위 loose로 갔다
+    for (i, (tag, line)) in item.tagged_mods.iter().enumerate() {
+        if defs.stats.contains_key(tag) {
+            out.push((format!("tmod:{i}"), mod_label(std::slice::from_ref(line)), marked(line), tag_kind(tag).0));
+        }
+    }
+    let (groups, flags) = split_flags(defs, item, sd);
+    for (i, g) in groups.iter().enumerate() {
+        out.push((format!("mod:{i}"), mod_label(g), g.iter().any(|l| marked(l)), "explicit"));
+    }
+    for (i, line) in item.fractured_mods.iter().enumerate() {
+        out.push((format!("fmod:{i}"), mod_label(std::slice::from_ref(line)), false, "fractured"));
+    }
+    for (fid, text) in flags {
+        // 타락·두 번 타락 표시도 기본 체크 (타락한 아이템은 더 바꿀 수 없어 값이 다르다)
+        let on = matches!(fid.as_str(), "misc:corrupted" | "misc:twice_corrupted");
+        out.push((format!("flag:{fid}"), text, on, "flag"));
+    }
+    for (i, (_, line)) in item.merc_mods.iter().enumerate() {
+        let (label, kind) = if is_merc_support(line) { (format!("└ {line}"), "merc_support") } else { (line.clone(), "merc_skill") };
+        out.push((format!("merc:{i}"), label, false, kind));
+    }
+    // 분류 못 한 옵션: 고를 수 없게 보여만 준다
+    for (i, line) in loose.unknown.iter().enumerate() {
+        out.push((format!("unknown:{i}"), strip_ranges(line), false, "unknown"));
+    }
+    out
+}
+
+/// 무기면 DPS 요약 줄 (파이썬판 main.dps_lines). 20퀄 미만이고 타락이 아니면 20퀄 환산값만.
+pub fn dps_lines(item: &ParsedItem) -> Vec<String> {
+    let Some(d) = dps_info(item) else { return Vec::new() };
+    let q20 = d.q20_dps.is_some();
+    let (dps, pdps) = if q20 { (d.q20_dps.unwrap(), d.q20_pdps.unwrap_or(d.pdps)) } else { (d.dps, d.pdps) };
+    let mut parts = Vec::new();
+    if round1(dps) != round1(pdps) {
+        parts.push(format!("DPS {}", comma1(dps))); // 원소·카오스가 없으면 합계는 물리와 같다
+    }
+    if pdps != 0.0 {
+        parts.push(format!("물리 DPS {}", comma1(pdps)));
+    }
+    if d.edps != 0.0 {
+        parts.push(format!("원소 {}", comma1(d.edps)));
+    }
+    if d.cdps != 0.0 {
+        parts.push(format!("카오스 {}", comma1(d.cdps)));
+    }
+    let mut lines = vec![format!("{}{}", if q20 { "20퀄 기준  " } else { "" }, parts.join("  ·  "))];
+    // 공속을 뺀 무기 피해. 물리뿐이면 합계를 따로 적지 않는다
+    if d.hit() != 0.0 {
+        let mut hit = Vec::new();
+        if round1(d.hit()) != round1(d.phys_hit()) {
+            hit.push(comma1(d.hit()));
+        }
+        if d.phys_hit() != 0.0 {
+            hit.push(format!("물리 {}", comma1(d.phys_hit())));
+        }
+        if d.ele_hit() != 0.0 {
+            hit.push(format!("원소 {}", comma1(d.ele_hit())));
+        }
+        if d.chaos_hit() != 0.0 {
+            hit.push(format!("카오스 {}", comma1(d.chaos_hit())));
+        }
+        lines.push(format!("타격당  {}", hit.join("  ·  ")));
+    }
+    lines
+}
+
+/// 옵션 창 제목: 고유·젬은 아이템 이름, 그 외는 베이스 이름
+pub fn options_title(defs: &Defs, item: &ParsedItem) -> String {
+    let base = base_of(defs, item);
+    if matches!(item.rarity.as_str(), "고유" | "젬") || base == item.search_label() {
+        item.search_label().to_string()
+    } else {
+        base
+    }
+}
+
+/// 옵션 창의 기본 선택
+#[allow(dead_code)] // 비교 시험에서 쓴다
+pub fn default_selection(defs: &Defs, item: &ParsedItem) -> BTreeSet<String> {
+    let scope = scope_options(defs, item);
+    let mut opts = available_options(item);
+    if !scope.is_empty() {
+        opts.retain(|o| o.0 != "base"); // 범위 줄에 '베이스'가 들어간다
+    }
+    opts.into_iter().chain(scope).filter(|o| o.2).map(|o| o.0).collect()
+}
+
+// ---------------- 쿼리 ----------------
+
+/// 무엇으로 검색했는지 사람이 읽는 설명
+#[derive(Debug, Clone, Default)]
+pub struct QueryInfo {
+    pub title: String,
+    pub criteria: Vec<String>,
+    pub note: String,
+    pub used_local: bool,
+    /// 고른 옵션 중 거래소 옵션과 대조하지 못한 것 (표시 문구). 있으면 검색하지 않는다.
+    pub unmatched: Vec<String>,
+}
+
+/// 숫자 찾기 (`-?\d+(?:\.\d+)?`): (시작, 끝)
+fn numbers(s: &str) -> Vec<(usize, usize)> {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let start = i;
+        let neg = b[i] == b'-' && i + 1 < b.len() && b[i + 1].is_ascii_digit();
+        if neg || b[i].is_ascii_digit() {
+            i += if neg { 1 } else { 0 };
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i + 1 < b.len() && b[i] == b'.' && b[i + 1].is_ascii_digit() {
+                i += 1;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            out.push((start, i));
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// '24(25-20)'처럼 현재값 뒤에 붙는 계층 범위 → [(앞 수, 뒤 수)] (부호 없이)
+fn tier_ranges(text: &str) -> Vec<(f64, f64)> {
+    let b = text.as_bytes();
+    let num = |i: &mut usize| -> Option<f64> {
+        let start = *i;
+        while *i < b.len() && (b[*i].is_ascii_digit() || b[*i] == b'.') {
+            *i += 1;
+        }
+        text[start..*i].parse().ok()
+    };
+    let skip_ws = |i: &mut usize| {
+        while *i < b.len() && b[*i] == b' ' {
+            *i += 1;
+        }
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(p) = text[i..].find('(') {
+        let mut j = i + p + 1;
+        skip_ws(&mut j);
+        let before_ok = i + p > 0 && b[..i + p].last().is_some_and(|c| c.is_ascii_digit() || *c == b' ');
+        if let (true, Some(a)) = (before_ok, num(&mut j)) {
+            skip_ws(&mut j);
+            let sep = text[j..].chars().next();
+            if matches!(sep, Some('-' | '–' | '~')) {
+                j += sep.unwrap().len_utf8();
+                skip_ws(&mut j);
+                if let Some(c) = num(&mut j) {
+                    out.push((a, c));
+                }
+            }
+        }
+        i = i + p + 1;
+    }
+    out
+}
+
+/// '+123(115-129)'처럼 현재값 뒤에 붙는 계층 범위의 최소값들
+/// (`-?\d+(?:\.\d+)?\s*\(\s*(-?\d+(?:\.\d+)?)\s*[-–~]`)
+fn tier_mins(text: &str) -> Vec<f64> {
+    let nums = numbers(text);
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < nums.len() {
+        let (_, end) = nums[k];
+        let rest = &text[end..];
+        let after = rest.trim_start();
+        if let Some(inner) = after.strip_prefix('(') {
+            let inner_t = inner.trim_start();
+            let off = text.len() - inner_t.len();
+            if let Some(&(s2, e2)) = nums.iter().find(|n| n.0 == off) {
+                let tail = text[e2..].trim_start();
+                if tail.starts_with('-') || tail.starts_with('–') || tail.starts_with('~') {
+                    out.push(text[s2..e2].parse().unwrap_or(0.0));
+                    // 다음 찾기는 이 범위 뒤에서 (겹치지 않게)
+                    k = nums.iter().position(|n| n.0 > e2).unwrap_or(nums.len());
+                    continue;
+                }
+            }
+        }
+        k += 1;
+    }
+    out
+}
+
+/// 수치가 하나뿐인 옵션은 하한을 건다. 같은 계층을 찾는 것이라 현재 값이 아니라 그 계층의
+/// 최소값을 쓴다 ('+123(115-129)' → 115). 범위 표기가 없으면 현재 값.
+/// 같은 스탯 두 조건의 값을 하나로: min+min, max+max(부호 뒤집힌 것끼리). 값이 없거나 선택지형이라
+/// 똑같으면 그대로(Null = 값 없음 그대로). 방향이 서로 다르면(min과 max) 합칠 수 없어 None — 따로 건다.
+fn sum_values(a: &Value, b: &Value) -> Option<Value> {
+    match ((a["min"].as_f64(), a["max"].as_f64()), (b["min"].as_f64(), b["max"].as_f64())) {
+        ((Some(x), None), (Some(y), None)) => Some(json!({"min": round2(x + y)})),
+        ((None, Some(x)), (None, Some(y))) => Some(json!({"max": round2(x + y)})),
+        ((None, None), (None, None)) if a == b => Some(a.clone()),
+        _ => None,
+    }
+}
+
+fn round2(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
+
+/// 범위를 뗀 문구에 숫자가 딱 둘이고 '~'(또는 '-')로 이어져 있으면 그 둘 ('1~34 추가' → (1, 34))
+fn pair_numbers(stripped: &str) -> Option<(f64, f64)> {
+    let nums = numbers(stripped);
+    if nums.len() != 2 {
+        return None;
+    }
+    let between = stripped[nums[0].1..nums[1].0].trim();
+    let second = &stripped[nums[1].0..nums[1].1];
+    // '1-34'는 숫자 찾기가 '-34'로 읽는다 → 사이가 비고 둘째가 '-'로 시작하면 그 '-'가 이음표
+    let joined = between == "~" || between == "-" || (between.is_empty() && second.starts_with('-'));
+    if !joined {
+        return None;
+    }
+    let a: f64 = stripped[nums[0].0..nums[0].1].parse().ok()?;
+    let b: f64 = second.trim_start_matches('-').parse().ok()?;
+    Some((a, b))
+}
+
+/// 옵션 한 줄 → 거래소 조건. 보통은 '같은 계층 이상'(롤 범위의 최소값)으로 건다.
+/// current=true(고유 아이템)면 현재값을 최소로 — 고유는 계층이 하나뿐이라 범위 최소값으로 걸면
+/// 같은 고유가 전부 걸려 아무 의미가 없다 (사용자 요청, 2026-11-29).
+fn mod_filter(text: &str, sid: &str, negated: bool, current: bool) -> Value {
+    let stripped = strip_ranges(text);
+    // '#~# 추가'처럼 숫자 둘로 된 피해 옵션: 거래소는 두 수의 평균으로 갖고 있다 → 평균으로 건다
+    let pair = pair_numbers(&stripped);
+    if current && !sid.contains('|') {
+        if let Some((a, b)) = pair {
+            return json!({"id": sid, "value": {"min": round2((a + b) / 2.0)}});
+        }
+        let nums = numbers(&stripped);
+        if nums.len() == 1 {
+            let v: f64 = stripped[nums[0].0..nums[0].1].parse().unwrap_or(0.0);
+            return if negated {
+                json!({"id": sid, "value": {"max": -v.abs()}})
+            } else {
+                json!({"id": sid, "value": {"min": v}})
+            };
+        }
+        // 숫자가 여럿('1~34 추가')이면 현재값 하나로 못 정한다 → 아래 보통 규칙대로
+    }
+    // 선택지형 옵션: 사전에 '스탯 id|선택지 번호'로 들어 있다 (군 주얼 인챈트·특출 패시브,
+    // '할당 OOO', 투구 인챈트 …). 쿼리에는 id와 선택지를 나눠 보내야 하고, 문구 속 숫자('10% 증가')는
+    // 선택지의 일부라 최소값으로 걸면 안 된다.
+    // 단, 'pseudo_…|번호'(부여된 젬 보조 효과·이식 젬)는 번호까지가 id다 — 나눠 보내면 '알 수 없는 스탯'
+    // (2026-12-03 실검색: imbued.pseudo_built_in_support|3435483009 967개, 나누면 오류)
+    if let Some((id, opt)) = sid.split_once('|') {
+        if id.split_once('.').is_some_and(|(_, stat)| stat.starts_with("pseudo_")) {
+            return json!({"id": sid});
+        }
+        let opt = opt.parse::<i64>().map(Value::from).unwrap_or_else(|_| Value::from(opt));
+        return json!({"id": id, "value": {"option": opt}});
+    }
+    if negated {
+        // '24(25-20)% 감소' = 거래소 값 -24, 같은 계층 이상 = '최소 20% 감소' = 값이 -20 이하.
+        // 범위가 큰 쪽부터 적혀 있어도(25-20) 가장 약한 쪽(작은 수)을 쓴다.
+        let ranges = tier_ranges(text);
+        if ranges.len() == 1 {
+            let weakest = ranges[0].0.min(ranges[0].1);
+            return json!({"id": sid, "value": {"max": -weakest}});
+        }
+        let stripped = strip_ranges(text);
+        let nums = numbers(&stripped);
+        if nums.len() == 1 && ranges.is_empty() {
+            let v: f64 = stripped[nums[0].0..nums[0].1].parse::<f64>().unwrap_or(0.0).abs();
+            return json!({"id": sid, "value": {"max": -v}});
+        }
+        return json!({"id": sid});
+    }
+    let tiers = tier_mins(text);
+    if tiers.len() == 1 {
+        return json!({"id": sid, "value": {"min": tiers[0]}});
+    }
+    if let Some((a, b)) = pair {
+        // 같은 계층 이상 = 양쪽 범위 최소값의 평균. 범위가 안 적혀 있으면 현재값의 평균.
+        let (a, b) = if tiers.len() == 2 { (tiers[0], tiers[1]) } else { (a, b) };
+        if tiers.len() == 2 || tiers.is_empty() {
+            return json!({"id": sid, "value": {"min": round2((a + b) / 2.0)}});
+        }
+    }
+    let nums = numbers(&stripped);
+    if nums.len() == 1 && tiers.is_empty() {
+        let v: f64 = stripped[nums[0].0..nums[0].1].parse().unwrap_or(0.0);
+        return json!({"id": sid, "value": {"min": v}});
+    }
+    json!({"id": sid})
+}
+
+/// 정해진 값으로 거는 조건: 양수면 그 이상, 음수면 그 이하 ('요구사항 없음' = -100 이하)
+fn fixed_filter(sid: &str, v: f64) -> Value {
+    if v > 0.0 {
+        json!({"id": sid, "value": {"min": v}})
+    } else if v < 0.0 {
+        json!({"id": sid, "value": {"max": v}})
+    } else {
+        json!({"id": sid})
+    }
+}
+
+/// 방어 수치 필터 묶음: POE1 armour_filters, POE2 equipment_filters
+fn defence_group(game: Game) -> &'static str {
+    if game == Game::Poe1 { "armour_filters" } else { "equipment_filters" }
+}
+
+fn equip_group(game: Game) -> &'static str {
+    // POE1은 weapon_filters / armour_filters, POE2는 equipment_filters 하나. 엉뚱한 묶음이면 무시된다.
+    if game == Game::Poe1 { "weapon_filters" } else { "equipment_filters" }
+}
+
+fn set_filter(filters: &mut Map<String, Value>, group: &str, key: &str, value: Value) {
+    let g = filters.entry(group.to_string()).or_insert_with(|| json!({"filters": {}}));
+    if g.get("filters").is_none() {
+        g["filters"] = json!({});
+    }
+    g["filters"][key] = value;
+}
+
+/// 고른 옵션으로 검색 쿼리를 만든다 (파이썬판 build_option_query).
+pub fn build_query(defs: &Defs, item: &ParsedItem, selected: &BTreeSet<String>, status: &str, variant: Variant) -> (Value, QueryInfo) {
+    let en = (!defs.en_stats.is_empty()).then_some(&defs.en_stats);
+    build_query_with(defs, item, selected, status, variant, crate::statdesc::get(item.game).as_deref(), en)
+}
+
+/// 문구 틀을 정해서 (비교 시험: None = 기존 대조만)
+pub fn build_query_with(
+    defs: &Defs,
+    item: &ParsedItem,
+    selected: &BTreeSet<String>,
+    status: &str,
+    variant: Variant,
+    sd: Option<&StatDesc>,
+    en: Option<&HashMap<String, StatTables>>,
+) -> (Value, QueryInfo) {
+    let mut inner = Map::new();
+    inner.insert("status".into(), json!({"option": status}));
+    let mut filters = Map::new();
+    let mut stats: Vec<Value> = Vec::new();
+    let mut info = QueryInfo { title: item.search_label().to_string(), ..Default::default() };
+    let sel = |k: &str| selected.contains(k);
+
+    if item.rarity == "고유" {
+        inner.insert("name".into(), json!(item.name));
+        if !item.base_type.is_empty() {
+            inner.insert("type".into(), json!(item.base_type));
+        }
+        info.criteria = vec![format!("이름: {}", item.name)];
+        if !item.base_type.is_empty() {
+            info.criteria.push(format!("베이스: {}", item.base_type));
+        }
+        // 삿된(POE1)·바알 고유(POE2) 버전은 옵션이 달라 값이 다르다 → 이 아이템 그대로만 (거래소에 그 필터가 있을 때)
+        if let Some(text) = defs.misc_text("mutated") {
+            set_filter(&mut filters, "misc_filters", "mutated", json!({"option": if item.mutated { "true" } else { "false" }}));
+            info.criteria.push(format!("{text}: {}", if item.mutated { "예" } else { "아니요" }));
+        }
+    } else if item.rarity == "젬" {
+        let (gem_type, disc) = resolve_gem(defs, item.search_label()).unwrap_or((item.name.clone(), None));
+        inner.insert(
+            "type".into(),
+            match &disc {
+                Some(d) => json!({"option": gem_type, "discriminator": d}),
+                None => json!(gem_type),
+            },
+        );
+        info.title = item.name.clone();
+        info.criteria = vec![format!("젬: {gem_type}")];
+        if disc.is_some() {
+            info.criteria.push(format!("변성: {}", item.name));
+        }
+        if let (true, Some(l)) = (sel("gem_level"), item.gem_level) {
+            set_filter(&mut filters, "misc_filters", "gem_level", json!({"min": l}));
+            info.criteria.push(format!("레벨 {l} 이상"));
+        }
+        if let (true, Some(q)) = (sel("gem_quality"), item.gem_quality) {
+            set_filter(&mut filters, "misc_filters", "quality", json!({"min": q}));
+            info.criteria.push(format!("퀄리티 {q}% 이상"));
+        }
+        // 부여된 젬은 보조 효과가 붙어 값이 다르다 → 이 젬 그대로만 (거래소에 그 필터가 있을 때)
+        if let Some(text) = defs.misc_text("gem_imbued") {
+            set_filter(&mut filters, "misc_filters", "gem_imbued", json!({"option": if item.imbued { "true" } else { "false" }}));
+            info.criteria.push(format!("{text}: {}", if item.imbued { "예" } else { "아니요" }));
+        }
+    } else if !item.merc_build.is_empty() && (sel("cat") || sel("base") || selected.is_empty()) {
+        // 용병 소환장: 빌드마다 따로 색인된 type, 빌드 무관이면 그냥 '용병 소환장'
+        let base = base_of(defs, item);
+        match warrant_type(defs, item).filter(|_| !sel("cat")) {
+            Some((t, disc, text)) => {
+                inner.insert("type".into(), json!({"option": t, "discriminator": disc}));
+                info.title = text.clone();
+                info.criteria = vec![format!("베이스: {text}")];
+            }
+            None => {
+                inner.insert("type".into(), json!(base));
+                info.title = base.clone();
+                info.criteria = vec![if sel("cat") { format!("종류: 모든 {base}") } else { format!("베이스: {base}") }];
+            }
+        }
+    } else if sel("cat") || sel("hand") {
+        let cat = item_category(defs, item);
+        let chosen = cat.and_then(|c| if sel("hand") { group_category(defs, &c.0) } else { Some(c) });
+        if let Some((id, text)) = chosen {
+            set_filter(&mut filters, "type_filters", "category", json!({"option": id}));
+            info.title = text.clone();
+            info.criteria = vec![format!("종류: {text}")];
+        }
+    } else if sel("base") || selected.is_empty() {
+        let base = base_of(defs, item);
+        inner.insert("type".into(), json!(base));
+        info.title = base.clone();
+        let kind = if !item.base_type.is_empty() || matches!(item.rarity.as_str(), "마법" | "희귀" | "일반" | "") {
+            "베이스"
+        } else {
+            "이름"
+        };
+        info.criteria = vec![format!("{kind}: {base}")];
+        if item.rarity.is_empty() && !item.name.is_empty() && item.name != base {
+            // 희귀도 없는 아이템은 등급 접두어('하위'/'상위' 사이렌의 촉수)마다 따로 색인된다.
+            // type은 정의 목록에 있는 이름만 받으므로 term에 전체 이름을 넣어 그 등급만 건다.
+            inner.insert("term".into(), json!(item.name));
+            info.title = item.name.clone();
+            info.criteria.push(format!("이름: {}", item.name));
+        }
+    } else {
+        // 베이스를 끄면 종류에 상관없이 나머지 조건으로만
+        info.title = if item.base_type.is_empty() { item.name.clone() } else { item.base_type.clone() };
+        info.criteria = vec!["베이스 무관".into()];
+    }
+
+    // 흔적 아이템은 고정 속성이 달라 값이 다르다 → 장비는 흔적 여부를 이 아이템 그대로 (거래소에 그 필터가 있을 때)
+    if item.vestigial || defs.is_equipment(&item.base_type) {
+        if let Some(text) = defs.misc_text("vestigial") {
+            set_filter(&mut filters, "misc_filters", "vestigial", json!({"option": if item.vestigial { "true" } else { "false" }}));
+            info.criteria.push(format!("{text}: {}", if item.vestigial { "예" } else { "아니요" }));
+        }
+    }
+    if matches!(item.rarity.as_str(), "희귀" | "마법" | "일반") {
+        // 베이스나 카테고리로 찾으면 같은 베이스의 고유가 섞인다 (6연결 고급 로브 → 타불라 라사)
+        set_filter(&mut filters, "type_filters", "rarity", json!({"option": "nonunique"}));
+        info.criteria.push("고유 제외".into());
+    }
+    if let (true, Some(l)) = (sel("ilvl"), item.item_level) {
+        set_filter(&mut filters, "misc_filters", "ilvl", json!({"min": l}));
+        let what = if item.merc_build.is_empty() { "아이템 레벨" } else { "용병 레벨" };
+        info.criteria.push(format!("{what} {l} 이상"));
+    }
+    for (key, label, _short, value) in dps_targets(item) {
+        if sel(key) {
+            set_filter(&mut filters, equip_group(item.game), key, json!({"min": round1(value)}));
+            info.criteria.push(format!("{label} {} 이상", comma1(value)));
+        }
+    }
+    for (key, label, value, q20) in defence_targets(item) {
+        if sel(key) {
+            set_filter(&mut filters, defence_group(item.game), key, json!({"min": value}));
+            info.criteria.push(format!("{label} {} 이상{}", comma0(value), if q20 { " (20퀄 기준)" } else { "" }));
+        }
+    }
+    if sel("links") && item.max_links > 0 {
+        set_filter(&mut filters, "socket_filters", "links", json!({"min": item.max_links}));
+        info.criteria.push(format!("연결된 홈 {}개 이상", item.max_links));
+    }
+
+    // 표식 (작열의 총주교 아이템 → misc 필터, 영향력 → pseudo 스탯)
+    let (groups, flag_list) = split_flags(defs, item, sd);
+    let loose_skill = classify_loose(defs, item, sd).skill;
+    let mut flag_stats: Vec<Value> = Vec::new();
+    for key in selected.iter().filter(|k| k.starts_with("flag:")) {
+        let r = &key["flag:".len()..];
+        let Some((kind, fid)) = r.split_once(':') else { continue };
+        if kind == "misc" {
+            set_filter(&mut filters, "misc_filters", fid, json!({"option": "true"}));
+            // 한 번 타락한 아이템: 두 번 타락한 것(고정 속성이 달라 값이 다르다)은 빼고 (거래소에 그 필터가 있을 때)
+            if fid == "corrupted" && !item.twice_corrupted {
+                if let Some(text) = defs.misc_text("twice_corrupted") {
+                    set_filter(&mut filters, "misc_filters", "twice_corrupted", json!({"option": "false"}));
+                    info.criteria.push(format!("{text}: 아니요"));
+                }
+            }
+        } else {
+            flag_stats.push(json!({"id": fid}));
+        }
+        let label = flag_list.iter().find(|(f, _)| f == r).map(|(_, t)| t.clone()).unwrap_or_else(|| fid.to_string());
+        info.criteria.push(format!("표식: {label}"));
+    }
+    if !flag_stats.is_empty() {
+        stats.push(json!({"type": "and", "filters": flag_stats}));
+    }
+
+    // 아이템이 가진 개별 옵션 (고른 것만). 키 앞머리 → (스탯 구역, 아이템의 목록, 이름)
+    let enchants = enchant_groups(defs, item, sd);
+    let mut picked: Vec<(&str, Vec<String>, &str, &String)> = Vec::new(); // (구역, 줄들, 이름, 옵션 키)
+    let dirs = dirs_of(selected);
+    for key in selected {
+        let Some((prefix, idx)) = key.split_once(':') else { continue };
+        let Ok(i) = idx.parse::<usize>() else { continue };
+        match prefix {
+            "mod" => {
+                if let Some(g) = groups.get(i) {
+                    picked.push(("explicit", g.clone(), "옵션", key));
+                }
+            }
+            // 한 '{ 고정 속성 부여 }' 블록은 줄바꿈으로 이어져 온다 → 줄로 나눠 대조
+            "emod" => {
+                if let Some(l) = enchants.get(i) {
+                    picked.push(("enchant", l.split('\n').map(str::to_string).collect(), "인챈트", key));
+                }
+            }
+            "imod" => {
+                if let Some(l) = item.implicit_mods.get(i) {
+                    picked.push(("implicit", l.split('\n').map(str::to_string).collect(), "고정 속성", key));
+                }
+            }
+            "fmod" => {
+                if let Some(l) = item.fractured_mods.get(i) {
+                    picked.push(("fractured", l.split('\n').map(str::to_string).collect(), "분열 속성", key));
+                }
+            }
+            "tmod" => {
+                if let Some((tag, l)) = item.tagged_mods.get(i).filter(|(tag, _)| defs.stats.contains_key(tag)) {
+                    picked.push((tag.as_str(), vec![l.clone()], tag_kind(tag).1, key));
+                }
+            }
+            "skill" => {
+                if let Some(l) = loose_skill.get(i) {
+                    picked.push(("skill", vec![l.clone()], "옵션", key));
+                }
+            }
+            _ => {}
+        }
+    }
+    if !picked.is_empty() {
+        // 같은 스탯이 여러 접사에 나뉘어 있으면(접두어와 접미어 둘 다 '최대 생명력') 거래소는 아이템의
+        // 그 스탯을 합친 값 하나로 갖고 있다 — 조건을 따로 걸면 큰 쪽 하나만 건 것과 같다.
+        // 그래서 같은 스탯 id끼리 하나로 합친다: 최소(min)끼리 더하고, 부호 뒤집힌 것(max)끼리 더한다.
+        let mut merged: Vec<(Value, &str, Vec<String>)> = Vec::new(); // (조건, 이름, 문구들)
+        // 같은 게임 문장의 스탯이 여럿이라 하나로 못 고른 것: (조건들, 대표 조건, 이름, 문구) → '이 중 하나라도'
+        let mut any_of: Vec<(Vec<Value>, Value, &str, String)> = Vec::new();
+        for (section, group, label, key) in &picked {
+            let dir = dirs.get(key.as_str()).copied();
+            let (matched, missed) = match_mods(defs, section, group, &item.prop_labels, variant, sd, en);
+            info.unmatched.extend(missed.iter().map(|l| format!("{label}: {}", strip_ranges(l))));
+            info.used_local |= matched.iter().any(|m| m.2);
+            for (sid, text, _, negated, value, alts) in matched {
+                // 숫자 없는 줄('항상 점화 유발')은 문구 틀이 정한 값으로 (그 외는 줄의 숫자로)
+                let filter_of = |sid: &str, negated: bool, value: Option<f64>| match value {
+                    Some(v) if !sid.contains('|') => fixed_filter(sid, v),
+                    _ => mod_filter(&text, sid, negated, item.rarity == "고유"),
+                };
+                // 사용자가 고른 방향 (옵션 창의 ↑↓–)
+                let with_dir = |mut f: Value| {
+                    if let Some(d) = dir {
+                        apply_dir(&mut f, &text, d);
+                    }
+                    f
+                };
+                let f = with_dir(filter_of(&sid, negated, value));
+                if !alts.is_empty() {
+                    let fs = std::iter::once(f.clone()).chain(alts.iter().map(|a| with_dir(filter_of(&a.0, a.1, a.2)))).collect();
+                    any_of.push((fs, f, label, strip_ranges(&text)));
+                    continue;
+                }
+                let text = strip_ranges(&text);
+                if let Some(m) = merged.iter_mut().find(|m| m.0["id"] == f["id"]) {
+                    if let Some(v) = sum_values(&m.0["value"], &f["value"]) {
+                        if !v.is_null() {
+                            m.0["value"] = v;
+                        }
+                        m.2.push(text);
+                        continue;
+                    }
+                }
+                merged.push((f, label, vec![text]));
+            }
+        }
+        let extra_of = |f: &Value, texts: &[String]| -> String {
+            let sum = if texts.len() > 1 { "합계 " } else { "" };
+            match (f["value"]["min"].as_f64(), f["value"]["max"].as_f64()) {
+                (Some(m), _) => format!(" ({sum}{} 이상)", short_g(m)),
+                // 부호 뒤집힌 옵션: 아이템에 적힌 낱말 그대로 ('최소 20% 감소' / '최소 10% 증폭')
+                (None, Some(m)) => format!(" ({sum}최소 {} {})", short_g(-m), direction_word(&texts[0])),
+                _ => String::new(),
+            }
+        };
+        let mut out: Vec<Value> = Vec::new();
+        for (f, label, texts) in merged {
+            info.criteria.push(format!("{label}: {}{}", texts.join(" + "), extra_of(&f, &texts)));
+            out.push(f);
+        }
+        if !out.is_empty() {
+            stats.push(json!({"type": "and", "filters": out}));
+        }
+        // '이 중 하나라도'인 줄들은 거래소 count 묶음 하나에 모두 넣고 최소 개수를 줄 수로 건다. 로그인 없이는 묶음을
+        // 여러 개 받지 않는다 (2026-12-01 실검색: 일반 묶음 + count 3개까지, count 4개면 '쿼리가 너무 복잡합니다' —
+        // 조건 수가 아니라 묶음 수 제한, 조건 18개짜리 한 묶음은 된다). 한 줄의 후보들은 같은 문장을 내는 서로 다른
+        // 스탯이라 한 아이템에 함께 붙지 않는다 → '최소 줄 수개'가 '줄마다 하나씩'과 같다.
+        if !any_of.is_empty() {
+            let mut all: Vec<Value> = Vec::new();
+            for (filters, f, label, text) in &any_of {
+                let extra = extra_of(f, std::slice::from_ref(text));
+                info.criteria.push(format!("{label}: {text}{extra} — 같은 문장의 스탯 {}개 중 하나", filters.len()));
+                all.extend(filters.iter().cloned());
+            }
+            stats.push(json!({"type": "count", "value": {"min": any_of.len()}, "filters": all}));
+        }
+    }
+
+    // 용병 스킬·보조 (값 없이 있기만 하면). 스킬 구획 하나 = 거래소 '용병 그룹'({"type":"mercenary"})
+    // 하나 — 그룹 안의 스탯은 같은 스킬에 함께 있어야 한다 (칼날 덫+다중 덫: and 532개 → 그룹 191개).
+    // 같은 문구가 두 id면('재의 전령') 앞의 것.
+    let mut merc_idx: Vec<usize> =
+        selected.iter().filter_map(|k| k.strip_prefix("merc:")).filter_map(|i| i.parse().ok()).collect();
+    merc_idx.sort_unstable();
+    let mut merc_groups: Vec<(usize, Vec<Value>, Vec<String>)> = Vec::new();
+    for i in merc_idx {
+        let Some((group, line)) = item.merc_mods.get(i) else { continue };
+        let text = merc_stat_text(line);
+        let Some(id) = defs.merc.get(&text).and_then(|ids| ids.first()) else {
+            info.unmatched.push(format!("용병 스킬: {line}"));
+            continue;
+        };
+        if merc_groups.last().is_none_or(|g| g.0 != *group) {
+            merc_groups.push((*group, Vec::new(), Vec::new()));
+        }
+        let g = merc_groups.last_mut().unwrap();
+        let f = json!({"id": id});
+        if !g.1.contains(&f) {
+            g.1.push(f);
+            g.2.push(text);
+        }
+    }
+    // 보조 젬을 고른 스킬만 용병 그룹으로. 스킬만 고른 것은 있기만 하면 되니 '및'(and) 묶음 하나에 모은다 —
+    // 용병 그룹은 비싸다 (로그인 없이 1개, 로그인해도 5개까지).
+    let mut skill_only: Vec<Value> = Vec::new();
+    let mut pos = 0;
+    for (_, filters, texts) in merc_groups {
+        let has_support = texts.iter().any(|t| t.ends_with("등급)"));
+        if has_support {
+            info.criteria.push(format!("용병 그룹: {}", texts.join(" + ")));
+            stats.insert(pos, json!({"type": "mercenary", "filters": filters}));
+            pos += 1;
+        } else {
+            info.criteria.push(format!("용병 스킬: {}", texts.join(" + ")));
+            for f in filters {
+                if !skill_only.contains(&f) {
+                    skill_only.push(f);
+                }
+            }
+        }
+    }
+    if !skill_only.is_empty() {
+        stats.insert(pos, json!({"type": "and", "filters": skill_only}));
+    }
+
+    if !filters.is_empty() {
+        inner.insert("filters".into(), Value::Object(filters));
+    }
+    if !stats.is_empty() {
+        inner.insert("stats".into(), json!(stats));
+    }
+    if matches!(item.rarity.as_str(), "희귀" | "일반") && stats.is_empty() && info.note.is_empty() {
+        info.note = "옵션 미반영 — 베이스 기준 시세".into();
+    }
+    (json!({"query": Value::Object(inner), "sort": {"price": "asc"}}), info)
+}
+
+// ---------------- 검색·조회 ----------------
+
+/// 매물 하나
+#[derive(Debug, Clone)]
+pub struct Listing {
+    pub amount: f64,
+    pub currency: String,
+    pub indexed: String, // ISO 시각
+    pub type_line: String,
+    /// 기준 화폐(POE1 카오스 / POE2 엑잘)로 환산한 값 (다시 정렬할 때 채운다)
+    pub pivot_amount: Option<f64>,
+    pub pivot_ko: &'static str,
+    /// 기준 화폐 id ('chaos' / 'exalted') — 환산 값 옆 그림
+    pub pivot_cur: &'static str,
+    /// 가격 화폐의 정식 이름 ('카오스 오브') — 거래소 정의에서. 모르면 짧은 이름
+    pub currency_name: String,
+}
+
+fn currency_ko(c: &str) -> &str {
+    match c {
+        "chaos" => "카오스",
+        "divine" => "신성",
+        "exalted" | "exalt" => "엑잘",
+        "alch" => "연금",
+        "vaal" => "바알",
+        "regal" => "리갈",
+        "annul" => "무효",
+        "chance" => "기회",
+        "fusing" => "융합",
+        "jewellers" | "jeweller" => "보석세공",
+        "chrome" => "채색",
+        "mirror" => "미러",
+        "regret" => "후회",
+        "scour" => "정화",
+        "blessed" => "축복",
+        "gcp" => "젬 세공",
+        "alt" => "변환",
+        "aug" => "증강",
+        "transmute" => "변화",
+        other => other,
+    }
+}
+
+/// 환산 가격을 짧게. 크면 정수, 작으면 소수 두 자리까지 (파이썬판 _short_num)
+fn short_num(v: f64) -> String {
+    if v >= 100.0 {
+        return comma0(v);
+    }
+    let s = if v >= 10.0 { format!("{v:.1}") } else { format!("{v:.2}") };
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn comma0(v: f64) -> String {
+    let digits = format!("{}", v.round().abs() as u64);
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if v < 0.0 { format!("-{out}") } else { out }
+}
+
+/// `f"{v:,.1f}"`
+fn comma1(v: f64) -> String {
+    let s = format!("{:.1}", v.abs());
+    let (int, frac) = s.split_once('.').unwrap_or((&s, "0"));
+    let int = comma0(int.parse::<f64>().unwrap_or(0.0));
+    format!("{}{int}.{frac}", if v < 0.0 { "-" } else { "" })
+}
+
+/// `f"{v:g}"` — 정수면 소수점 없이
+/// 옵션 값 조건의 방향 — 아이템에 적힌 줄 기준 (거래소 값의 최소/최대가 아니다)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dir {
+    /// 이 값 이상 ('30% 감소' 줄이면 30% 이상 감소)
+    Up,
+    /// 이 값 이하
+    Down,
+    /// 값 조건 없음 (옵션이 붙어 있기만 하면)
+    Any,
+}
+
+impl Dir {
+    pub fn next(self) -> Dir {
+        match self {
+            Dir::Up => Dir::Down,
+            Dir::Down => Dir::Any,
+            Dir::Any => Dir::Up,
+        }
+    }
+    #[allow(dead_code)] // 화면은 선으로 그린다 (시험 출력·로그용)
+    pub fn arrow(self) -> &'static str {
+        match self {
+            Dir::Up => "↑",
+            Dir::Down => "↓",
+            Dir::Any => "–",
+        }
+    }
+    fn code(self) -> &'static str {
+        match self {
+            Dir::Up => "up",
+            Dir::Down => "down",
+            Dir::Any => "any",
+        }
+    }
+    fn parse(s: &str) -> Option<Dir> {
+        match s {
+            "up" => Some(Dir::Up),
+            "down" => Some(Dir::Down),
+            "any" => Some(Dir::Any),
+            _ => None,
+        }
+    }
+}
+
+/// 고른 옵션 키와 함께 넘기는 방향: 'dir:{옵션 키}={up|down|any}'
+pub fn dir_key(key: &str, d: Dir) -> String {
+    format!("dir:{key}={}", d.code())
+}
+
+fn dirs_of(selected: &BTreeSet<String>) -> HashMap<String, Dir> {
+    selected
+        .iter()
+        .filter_map(|k| k.strip_prefix("dir:"))
+        .filter_map(|r| r.rsplit_once('='))
+        .filter_map(|(k, d)| Some((k.to_string(), Dir::parse(d)?)))
+        .collect()
+}
+
+/// 줄에 적힌 수(부호 포함)와 거래소 값의 관계: 같은 부호면 1, 반대면 -1 ('30% 감소' 줄 = 거래소 값 -30)
+fn line_sign(line: &str, trade: f64) -> f64 {
+    let s = strip_ranges(line);
+    let d = numbers(&s).first().and_then(|&(a, b)| s[a..b].parse::<f64>().ok()).unwrap_or(trade);
+    if d != 0.0 && trade != 0.0 && (d < 0.0) != (trade < 0.0) { -1.0 } else { 1.0 }
+}
+
+/// 조건 하나 → (거래소 기준값, 줄 기준 방향). 값 조건이 없으면 None
+fn filter_dir(f: &Value, line: &str) -> Option<(f64, Dir)> {
+    let (t, trade_up) = match (f["value"]["min"].as_f64(), f["value"]["max"].as_f64()) {
+        (Some(m), _) => (m, true),
+        (None, Some(m)) => (m, false),
+        _ => return None,
+    };
+    let up = trade_up == (line_sign(line, t) > 0.0);
+    Some((t, if up { Dir::Up } else { Dir::Down }))
+}
+
+/// 줄에 적힌 등급 범위 (부호 그대로): '스킬의 총 마나 소모 -9(-10--8)' → (-10, -8). 숫자 둘짜리 줄은 None
+fn display_range(line: &str) -> Option<(f64, f64)> {
+    let open = line.find('(')?;
+    let inner = &line[open + 1..open + line[open..].find(')')?];
+    let num = |s: &str| -> Option<(f64, usize)> {
+        let b = s.as_bytes();
+        let mut i = usize::from(b.first() == Some(&b'-'));
+        let start = i;
+        while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
+            i += 1;
+        }
+        (i > start).then(|| s[..i].parse().ok().map(|v| (v, i))).flatten()
+    };
+    let (a, i) = num(inner)?;
+    let rest = inner[i..].strip_prefix('-')?;
+    let (b, j) = num(rest)?;
+    (j == rest.len()).then_some((a, b))
+}
+
+/// 사용자가 고른 방향으로 조건을 바꾼다. 방향이 기존 조건과 같으면 그대로.
+/// 반대로 바뀌면 기준값도 같은 등급 범위의 반대쪽 끝으로 ('-9(-10--8)'은 기존 '최소 -10' → '최대 -8' —
+/// 그대로 '최대 -10'이면 이 아이템 자신도 빠진다). 기준값이 지금 값이면(고유 아이템) 그대로 둔다.
+fn apply_dir(f: &mut Value, line: &str, d: Dir) {
+    let Some((t, now)) = filter_dir(f, line) else { return };
+    match d {
+        Dir::Any => {
+            if let Some(o) = f.as_object_mut() {
+                o.remove("value");
+            }
+        }
+        Dir::Up | Dir::Down => {
+            let sign = line_sign(line, t);
+            let trade_up = (d == Dir::Up) == (sign > 0.0);
+            let mut t2 = t;
+            if d != now && pair_numbers(&strip_ranges(line)).is_none() {
+                let cur = numbers(&strip_ranges(line)).first().and_then(|&(a, b)| strip_ranges(line)[a..b].parse::<f64>().ok());
+                let at_current = cur.is_some_and(|c| (c * sign - t).abs() < 1e-9);
+                if let (false, Some((a, b))) = (at_current, display_range(line)) {
+                    let (x, y) = (a * sign, b * sign);
+                    t2 = if trade_up { x.min(y) } else { x.max(y) };
+                }
+            }
+            f["value"] = if trade_up { json!({"min": t2}) } else { json!({"max": t2}) };
+        }
+    }
+}
+
+/// 옵션 창의 조건 칸 하나
+#[derive(Clone, Debug)]
+pub struct Cond {
+    /// 방향별로 보여 줄 수 (↑, ↓) — 그 방향으로 검색할 때 실제로 거는 거래소 기준값을 줄에 적힌 부호로 바꾼 것.
+    /// 방향이 바뀌면 기준값이 등급 범위의 반대쪽 끝으로 옮겨 가므로 둘이 다를 수 있다
+    pub nums: (String, String),
+    /// 기본 방향 (줄 기준): 사용자가 바꾼 것 → 기본값 표(optdirs) → 기존 규칙
+    pub dir: Dir,
+    /// 기억 키와 줄 부호 (줄의 수 × 부호 = 거래소 값) — 화살표를 바꾸면 거래소 값 기준으로 바꿔 적는다
+    pub mem: (String, f64),
+}
+
+/// 줄 기준 방향 ↔ 거래소 값 기준 (sign: 줄의 수와 거래소 값의 부호 관계)
+pub fn to_trade(d: Dir, sign: f64) -> crate::optdirs::TradeDir {
+    use crate::optdirs::TradeDir;
+    match d {
+        Dir::Any => TradeDir::Any,
+        Dir::Up if sign > 0.0 => TradeDir::Min,
+        Dir::Up => TradeDir::Max,
+        Dir::Down if sign > 0.0 => TradeDir::Max,
+        Dir::Down => TradeDir::Min,
+    }
+}
+
+fn from_trade(t: crate::optdirs::TradeDir, sign: f64) -> Dir {
+    use crate::optdirs::TradeDir;
+    match t {
+        TradeDir::Any => Dir::Any,
+        TradeDir::Min if sign > 0.0 => Dir::Up,
+        TradeDir::Min => Dir::Down,
+        TradeDir::Max if sign > 0.0 => Dir::Down,
+        TradeDir::Max => Dir::Up,
+    }
+}
+
+/// 옵션 창의 조건 칸: 옵션 키 → 조건 칸. 값 조건이 하나로 정해지는 옵션만
+/// (여러 스탯짜리 옵션·값 조건이 없는 옵션은 조건 칸이 없다 — 바꿔도 걸 값이 없다).
+pub fn mod_conditions(defs: &Defs, item: &ParsedItem) -> HashMap<String, Cond> {
+    let mut out = HashMap::new();
+    for (key, label, _, kind) in mod_options(defs, item) {
+        if matches!(kind, "flag" | "merc_skill" | "merc_support" | "unknown") {
+            continue;
+        }
+        let sel: BTreeSet<String> = [key.clone()].into_iter().collect();
+        let (q, _) = build_query(defs, item, &sel, "securable", Variant::Auto);
+        let filters: Vec<&Value> =
+            q["query"]["stats"].as_array().into_iter().flatten().flat_map(|g| g["filters"].as_array().into_iter().flatten()).collect();
+        let Some(f) = filters.first() else { continue };
+        let same_value = filters.iter().all(|g| g["value"] == f["value"]);
+        if !same_value || label.contains('\n') && filters.len() > 1 {
+            continue;
+        }
+        let line = label.lines().find(|l| !numbers(&strip_ranges(l)).is_empty()).unwrap_or(&label);
+        let Some((t, rule)) = filter_dir(f, line) else { continue };
+        let Some(id) = f["id"].as_str() else { continue };
+        let sign = line_sign(line, t);
+        let mem_key = crate::optdirs::key_of(item.game, id);
+        let dir = crate::optdirs::get(&mem_key).map_or(rule, |d| from_trade(d, sign));
+        // 방향마다 실제 검색이 걸 값을 그대로 만들어 본다 (방향이 바뀌면 기준값이 등급 범위의 반대쪽 끝으로 옮겨 간다)
+        let shown = |d: Dir| {
+            let sel: BTreeSet<String> = [key.clone(), dir_key(&key, d)].into_iter().collect();
+            let (q, _) = build_query(defs, item, &sel, "securable", Variant::Auto);
+            let v = q["query"]["stats"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|g| g["filters"].as_array().into_iter().flatten())
+                .find_map(|f| f["value"]["min"].as_f64().or_else(|| f["value"]["max"].as_f64()))
+                .unwrap_or(t);
+            short_g(v * sign)
+        };
+        let nums = (shown(Dir::Up), shown(Dir::Down));
+        out.insert(key, Cond { nums, dir, mem: (mem_key, sign) });
+    }
+    out
+}
+
+fn short_g(v: f64) -> String {
+    if v == v.trunc() && v.abs() < 1e15 { format!("{}", v as i64) } else { format!("{v}") }
+}
+
+/// 매물 가격 화폐의 정식 이름 (거래소 정의의 static 이름, 엑잘은 'exalted'·'exalt' 둘 다). 모르면 짧은 이름
+fn currency_name(defs: &Defs, code: &str) -> String {
+    let alias = match code {
+        "exalt" => "exalted",
+        "exalted" => "exalt",
+        other => other,
+    };
+    defs.statics
+        .iter()
+        .find(|s| s.id == code)
+        .or_else(|| defs.statics.iter().find(|s| s.id == alias))
+        .map(|s| s.name.clone())
+        .unwrap_or_else(|| currency_ko(code).to_string())
+}
+
+impl Listing {
+    /// 가격 수 ('3', '1.5')
+    pub fn amount_text(&self) -> String {
+        if self.amount == self.amount.trunc() { format!("{}", self.amount as i64) } else { format!("{}", self.amount) }
+    }
+
+    /// 기준 화폐로 환산한 값과 그 화폐 id — 가격 화폐가 기준 화폐면 None
+    pub fn conv(&self) -> Option<(String, &'static str)> {
+        let p = self.pivot_amount?;
+        (currency_ko(&self.currency) != self.pivot_ko).then(|| (short_num(p), self.pivot_cur))
+    }
+
+    /// 로그용 한 줄 ('3 카오스 ≈ …')
+    #[allow(dead_code)]
+    pub fn price_text(&self) -> String {
+        let mut text = format!("{} {}", self.amount_text(), currency_ko(&self.currency));
+        if let Some((p, _)) = self.conv() {
+            text += &format!("  ≈ {p} {}", self.pivot_ko);
+        }
+        text
+    }
+
+    /// 등록된 지 몇 초 (시각을 못 읽으면 None)
+    pub fn age_secs(&self) -> Option<i64> {
+        parse_iso(&self.indexed).map(|t| (now() - t).max(0.0) as i64)
+    }
+}
+
+/// 초 → '5분 전' · '2시간 전' · '3일 전'
+pub fn age_label(s: i64) -> String {
+    if s < 3600 {
+        format!("{}분 전", s / 60)
+    } else if s < 86400 {
+        format!("{}시간 전", s / 3600)
+    } else {
+        format!("{}일 전", s / 86400)
+    }
+}
+
+impl Listing {
+}
+
+/// '2026-11-16T05:00:00Z' → 유닉스 초
+fn parse_iso(s: &str) -> Option<f64> {
+    let s = s.trim_end_matches('Z');
+    let (date, time) = s.split_once('T')?;
+    let d: Vec<i64> = date.split('-').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    let t: Vec<f64> = time.split(':').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    if d.len() != 3 || t.len() < 2 {
+        return None;
+    }
+    // 날짜 → 1970-01-01부터 날 수 (Howard Hinnant의 days_from_civil)
+    let (y, m, day) = (if d[1] <= 2 { d[0] - 1 } else { d[0] }, d[1], d[2]);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days as f64 * 86400.0 + t[0] * 3600.0 + t[1] * 60.0 + t.get(2).copied().unwrap_or(0.0))
+}
+
+pub const STATUS_TEXT: [(&str, &str); 4] =
+    [("securable", "즉시 구입"), ("online", "직접 거래"), ("available", "즉시 구입+직접 거래"), ("any", "전체")];
+
+pub fn status_text(s: &str) -> String {
+    STATUS_TEXT.iter().find(|(k, _)| *k == s).map(|(_, v)| v.to_string()).unwrap_or_else(|| s.to_string())
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchResult {
+    pub game: Game,
+    pub label: String,
+    pub league: String,
+    pub total: u64,
+    pub listings: Vec<Listing>,
+    pub web_url: String,
+    pub note: String,
+    pub status_text: String,
+    pub criteria: Vec<String>,
+}
+
+/// POE2 검색 경로에 realm 세그먼트('poe2')가 붙는지 (0 = 모름, 1 = 붙음, 2 = 안 붙음)
+static POE2_REALM: AtomicU8 = AtomicU8::new(0);
+
+fn search(http: &Http, game: Game, league: &str, query: &Value) -> Result<(String, Vec<String>, u64), NetError> {
+    let lg = quote(league);
+    let data = if game == Game::Poe1 {
+        Http::checked(http.trade_post_raw(&format!("/api/trade/search/{lg}"), query)?)?
+    } else {
+        let paths = match POE2_REALM.load(Ordering::Relaxed) {
+            1 => vec![format!("/api/trade2/search/poe2/{lg}")],
+            2 => vec![format!("/api/trade2/search/{lg}")],
+            _ => vec![format!("/api/trade2/search/poe2/{lg}"), format!("/api/trade2/search/{lg}")],
+        };
+        let mut got = None;
+        for (i, path) in paths.iter().enumerate() {
+            let resp = http.trade_post_raw(path, query)?;
+            if resp.status == 404 && i == 0 && paths.len() > 1 {
+                continue;
+            }
+            if POE2_REALM.load(Ordering::Relaxed) == 0 && resp.status < 300 {
+                POE2_REALM.store(if path.contains("search/poe2/") { 1 } else { 2 }, Ordering::Relaxed);
+            }
+            got = Some(Http::checked(resp)?);
+            break;
+        }
+        got.ok_or_else(|| NetError::Other("POE2 검색 경로를 찾지 못함".into()))?
+    };
+    let id = data["id"].as_str().unwrap_or("").to_string();
+    let ids = data["result"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
+    Ok((id, ids, data["total"].as_u64().unwrap_or(0)))
+}
+
+/// 매물 조회. 거래소 fetch는 한 번에 10개까지라 10개씩 나눠 보낸다.
+fn fetch(http: &Http, game: Game, qid: &str, ids: &[String]) -> Result<Vec<Listing>, NetError> {
+    let mut out = Vec::new();
+    for chunk in ids.chunks(10) {
+        let joined = chunk.join(",");
+        let path = if game == Game::Poe1 {
+            format!("/api/trade/fetch/{joined}?query={qid}")
+        } else {
+            let realm = if POE2_REALM.load(Ordering::Relaxed) == 1 { "&realm=poe2" } else { "" };
+            format!("/api/trade2/fetch/{joined}?query={qid}{realm}")
+        };
+        let data = http.trade_get(&path)?;
+        for row in data["result"].as_array().into_iter().flatten() {
+            if row.is_null() {
+                continue;
+            }
+            let l = &row["listing"];
+            out.push(Listing {
+                amount: l["price"]["amount"].as_f64().unwrap_or(0.0),
+                currency: l["price"]["currency"].as_str().unwrap_or("?").to_string(),
+                indexed: l["indexed"].as_str().unwrap_or("").to_string(),
+                type_line: row["item"]["typeLine"].as_str().unwrap_or("").to_string(),
+                pivot_amount: None,
+                pivot_ko: "",
+                pivot_cur: "",
+                currency_name: String::new(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// 로그인 없이는 용병 그룹을 한 쿼리에 하나만 받는다 ('쿼리가 너무 복잡합니다… 로그인 시 제한 수치가
+/// 증가합니다'). 그룹이 둘 이상이면 앱에서 검색하지 않고 브라우저(로그인된)로 쿼리째 넘긴다.
+/// 그룹은 보조 젬을 고른 스킬만 생긴다 (스킬만 고르면 '및' 묶음) → 보조 줄의 키만: 'merc:i' → 그룹 번호.
+pub fn merc_group_keys(item: &ParsedItem) -> Vec<(String, usize)> {
+    item.merc_mods
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, line))| is_merc_support(line))
+        .map(|(i, (g, _))| (format!("merc:{i}"), *g))
+        .collect()
+}
+
+/// 용병 그룹은 로그인해도 쿼리당 5개까지 (사용자 확인)
+pub const MERC_GROUP_MAX: usize = 5;
+
+/// 쿼리를 거래소 주소의 ?q= 값으로. 영문·숫자와 { } [ ] : , 는 그대로 두고 나머지(따옴표, 공백, 한글)만
+/// 인코딩한다 — 다 인코딩하면 주소가 1.5배로 길어진다.
+fn q_param(query: &Value) -> String {
+    let text = query.to_string();
+    let mut out = String::with_capacity(text.len() * 2);
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'{' | b'}' | b'[' | b']' | b':' | b',') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// 검색 id 없이 쿼리째 여는 거래소 주소 (거래소 페이지가 ?q=를 읽어 그 조건으로 검색한다)
+pub fn query_url(game: Game, league: &str, query: &Value) -> String {
+    let lg = quote(league);
+    let q = q_param(query);
+    if game == Game::Poe1 {
+        return format!("{BASE}/trade/search/{lg}?q={q}");
+    }
+    let realm = if POE2_REALM.load(Ordering::Relaxed) == 1 { "poe2/" } else { "" };
+    format!("{BASE}/trade2/search/{realm}{lg}?q={q}")
+}
+
+pub fn web_url(game: Game, league: &str, qid: &str) -> String {
+    let lg = quote(league);
+    if game == Game::Poe1 {
+        return format!("{BASE}/trade/search/{lg}/{qid}");
+    }
+    let realm = if POE2_REALM.load(Ordering::Relaxed) == 1 { "poe2/" } else { "" };
+    format!("{BASE}/trade2/search/{realm}{lg}/{qid}")
+}
+
+/// 매물을 기준 화폐로 환산해 실제로 싼 순으로 다시 세운다. 거래소 서버의 가격 정렬은 자체
+/// 환율표를 써서 실시간 시세를 못 따라간다 (POE2에서 카오스가 엑잘보다 비싼데도 싸 보이던 이유).
+/// 환산할 수 없는 화폐는 서버 순서 그대로 뒤에 남긴다.
+pub fn rank_listings(prices: Option<&Prices>, game: Game, listings: Vec<Listing>) -> Vec<Listing> {
+    let Some(p) = prices else { return listings };
+    if listings.len() < 2 {
+        return listings;
+    }
+    let mut ordered: Vec<(f64, usize, Listing)> = Vec::new();
+    let mut unknown: Vec<Listing> = Vec::new();
+    for (i, mut l) in listings.into_iter().enumerate() {
+        let rate = p.pivot_price(&l.currency).or_else(|| match l.currency.as_str() {
+            "exalt" => p.pivot_price("exalted"),
+            "exalted" => p.pivot_price("exalt"),
+            _ => None,
+        });
+        match rate {
+            Some(r) => {
+                let v = l.amount * r;
+                l.pivot_amount = Some(v);
+                l.pivot_ko = unit_ko(game);
+                l.pivot_cur = crate::exchange::pivot_id(game);
+                ordered.push((v, i, l));
+            }
+            None => unknown.push(l),
+        }
+    }
+    if ordered.is_empty() {
+        return unknown;
+    }
+    ordered.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    ordered.into_iter().map(|x| x.2).chain(unknown).collect()
+}
+
+pub struct SearchConfig {
+    pub status: String,
+    pub result_count: usize,
+    pub rank: bool,
+    pub price_pool: usize,
+}
+
+/// 고른 옵션으로 검색 → 결과 (파이썬판 do_option_search).
+/// 고른 옵션으로 쿼리를 만들되, 거래소 옵션과 대조하지 못한 옵션이 있으면 만들지 않는다 —
+/// 그 옵션을 빼고 검색하면 엉뚱한 시세가 나온다. 무엇을 못 찾았는지만 돌려준다.
+/// (로컬/전역 판단이 틀려 못 찾았을 수 있어 다른 변형으로도 대조해 본다)
+pub fn checked_query(defs: &Defs, item: &ParsedItem, selected: &BTreeSet<String>, status: &str) -> Result<(Value, QueryInfo), NetError> {
+    let first = build_query(defs, item, selected, status, Variant::Auto);
+    let ok = if first.1.unmatched.is_empty() {
+        Some(first.clone())
+    } else {
+        [Variant::Local, Variant::Global]
+            .into_iter()
+            .map(|v| build_query(defs, item, selected, status, v))
+            .find(|r| r.1.unmatched.is_empty())
+    };
+    let Some(ok) = ok else { return Err(NetError::Unmatched(first.1.unmatched)) };
+    let groups = ok.0["query"]["stats"].as_array().into_iter().flatten().filter(|g| g["type"] == "mercenary").count();
+    if groups > MERC_GROUP_MAX {
+        return Err(NetError::Other(format!(
+            "용병 그룹(보조 젬을 고른 스킬)은 로그인해도 {MERC_GROUP_MAX}개까지만 걸 수 있습니다 — 지금 {groups}개. 보조 젬 체크를 줄여 주세요"
+        )));
+    }
+    Ok(ok)
+}
+
+pub fn run_search(
+    http: &Http,
+    defs: &Defs,
+    prices: Option<&Prices>,
+    item: &ParsedItem,
+    league: &str,
+    selected: &BTreeSet<String>,
+    cfg: &SearchConfig,
+) -> Result<SearchResult, NetError> {
+    let status = cfg.status.as_str();
+    let (mut query, mut info) = checked_query(defs, item, selected, status)?;
+    let mut found: Option<(String, Vec<String>, u64)> = None;
+    let mut query_error: Option<NetError> = None;
+    // 즉시 구입 매물이 없으면 직접 거래로 넘어가지 않고 '없음'으로 끝낸다
+    match search(http, item.game, league, &query) {
+        Ok(r) => found = Some(r),
+        Err(e @ NetError::Query(_)) => query_error = Some(e),
+        Err(e) => return Err(e),
+    }
+    // 로컬/전역 옵션 판단이 틀렸을 수 있으니, 결과가 0이면 반대 변형으로 한 번 더
+    // (용병 소환장엔 로컬 옵션이 없다 — 다시 만들면 위에서 합친 용병 그룹이 되살아날 뿐)
+    if found.as_ref().is_some_and(|f| f.2 == 0) && item.merc_build.is_empty() {
+        let alt = if info.used_local { Variant::Global } else { Variant::Local };
+        let (aq, ai) = build_query(defs, item, selected, status, alt);
+        if aq != query {
+            if let Ok(r) = search(http, item.game, league, &aq) {
+                if r.2 > 0 {
+                    found = Some(r);
+                    query = aq;
+                    info = ai;
+                }
+            }
+        }
+    }
+    // 거래소 등록 형식과 다른 이름(신규 아이템 등)은 유사 검색으로
+    if found.is_none() && !matches!(item.rarity.as_str(), "희귀" | "일반") {
+        let q = json!({"query": {"status": {"option": status}, "term": item.search_label()}, "sort": {"price": "asc"}});
+        if let Ok(r) = search(http, item.game, league, &q) {
+            found = Some(r);
+            query = q;
+            info = QueryInfo {
+                title: item.search_label().to_string(),
+                criteria: vec![format!("유사 이름 검색: \"{}\"", item.search_label())],
+                note: "정확 검색이 안 돼 이름으로 훑었습니다".into(),
+                ..Default::default()
+            };
+        }
+    }
+    let Some((qid, ids, total)) = found else {
+        return Err(query_error.unwrap_or_else(|| NetError::Other("검색 실패".into())));
+    };
+    let want = cfg.result_count.max(1);
+    let mut pool = if cfg.rank { want.max(cfg.price_pool) } else { want };
+    // 희귀도 없는 아이템은 등급마다 이름이 다르다 — 접두어 없는 가운데 등급은 다른 등급까지
+    // 잡히므로 받아온 매물의 실제 이름으로 거른다 (걸러져 모자랄 수 있어 조금 더 받는다).
+    let exact = item.rarity.is_empty() && !item.name.is_empty() && query["query"].get("type").is_some();
+    if exact {
+        pool = pool.max(30);
+    }
+    let mut listings = fetch(http, item.game, &qid, &ids[..pool.min(ids.len())])?;
+    if exact {
+        let before = listings.len();
+        listings.retain(|l| l.type_line.is_empty() || l.type_line == item.name);
+        let dropped = before - listings.len();
+        if dropped > 0 {
+            let sep = if info.note.is_empty() { "" } else { " · " };
+            info.note = format!("{}{sep}이름이 다른 등급 {dropped}개 제외 (총 매물 수에는 포함)", info.note);
+        }
+    }
+    if cfg.rank {
+        listings = rank_listings(prices, item.game, listings);
+    }
+    listings.truncate(want);
+    for l in &mut listings {
+        l.currency_name = currency_name(defs, &l.currency);
+    }
+    Ok(SearchResult {
+        game: item.game,
+        label: info.title,
+        league: league.to_string(),
+        total,
+        listings,
+        web_url: web_url(item.game, league, &qid),
+        note: info.note,
+        status_text: status_text(status),
+        criteria: info.criteria,
+    })
+}
+
+#[allow(dead_code)]
+pub fn key(game: Game) -> &'static str {
+    game_key(game)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges_and_tiers() {
+        assert_eq!(strip_ranges("+37(36-45)%"), "+37%");
+        assert_eq!(strip_ranges("번개 피해 1(1-3)~34(31-43) 추가"), "번개 피해 1~34 추가");
+        assert_eq!(strip_ranges("(설명 괄호) 그대로"), "(설명 괄호) 그대로");
+        assert_eq!(tier_mins("생명력 최대치 +123(115-129)"), vec![115.0]);
+        assert_eq!(tier_mins("1(1-3)~34(31-43)"), vec![1.0, 31.0]);
+        assert_eq!(mod_filter("+123(115-129) 최대 생명력", "x", false, false)["value"]["min"], 115.0);
+        assert_eq!(mod_filter("화염 저항 +32%", "x", false, false)["value"]["min"], 32.0);
+        // '#~# 추가'는 평균: 같은 계층 이상 = 범위 최소값들의 평균 (1+31)/2
+        assert_eq!(mod_filter("1(1-3)~34(31-43) 추가", "x", false, false)["value"]["min"], 16.0);
+        assert_eq!(mod_filter("공격 시 물리 피해 10~20 추가", "x", false, false)["value"]["min"], 15.0);
+        // 선택지형 옵션: id와 선택지를 나누고 문구 속 숫자는 쓰지 않는다
+        let f = mod_filter("추가된 소형 패시브 스킬 효과: 비-피해 상태 이상 효과 10% 증가", "enchant.stat_3948993189|23", false, false);
+        assert_eq!(f, json!({"id": "enchant.stat_3948993189", "value": {"option": 23}}));
+        // '감소'로 보이는 '증가' 스탯: 값이 음수 → 같은 계층 이상 = 가장 약한 감소 이하
+        let f = mod_filter("플레이어에게 적용되는 중독 지속시간 24(25-20)% 감소", "x", true, false);
+        assert_eq!(f["value"]["max"], -20.0);
+        assert_eq!(mod_filter("무언가 30% 감소", "x", true, false)["value"]["max"], -30.0);
+        // 고유: 현재값을 최소로 (범위 최소값 아님)
+        assert_eq!(mod_filter("+123(115-129) 최대 생명력", "x", false, true)["value"]["min"], 123.0);
+        assert_eq!(mod_filter("플레이어에게 적용되는 중독 지속시간 24(25-20)% 감소", "x", true, true)["value"]["max"], -24.0);
+        assert_eq!(mod_filter("1(1-3)~34(31-43) 추가", "x", false, true)["value"]["min"], 17.5);
+        assert_eq!(pair_numbers("골렘이 주는 공격 물리 피해 3-7 추가"), Some((3.0, 7.0)));
+        assert_eq!(pair_numbers("화염 저항 +30%"), None);
+        assert_eq!(mod_filter("효과 10% 증가", "enchant.stat_1|23", false, true)["value"]["option"], 23);
+        assert_eq!(tier_ranges("24(25-20)% 감소"), vec![(25.0, 20.0)]);
+        // 방향 낱말 뒤집기는 양쪽으로, 섞여 있어도 한 번에
+        assert_eq!(flip_direction("받는 피해 10% 감소"), "받는 피해 10% 증가");
+        assert_eq!(flip_direction("받는 피해 10% 증가"), "받는 피해 10% 감소");
+        assert_eq!(flip_direction("받는 물리 피해 5% 증폭"), "받는 물리 피해 5% 감폭");
+        assert_eq!(flip_direction("받는 물리 피해 5% 감폭"), "받는 물리 피해 5% 증폭");
+        assert_eq!(flip_direction("A 증가, B 감폭"), "A 감소, B 증폭");
+        assert_eq!(direction_word("x 10% 증폭"), "증폭");
+        assert_eq!(direction_word("x 10% 감소"), "감소");
+        // 같은 스탯 두 조건 합치기
+        assert_eq!(sum_values(&json!({"min": 35.0}), &json!({"min": 20.0})), Some(json!({"min": 55.0})));
+        assert_eq!(sum_values(&json!({"max": -20.0}), &json!({"max": -10.0})), Some(json!({"max": -30.0})));
+        assert_eq!(sum_values(&json!({"min": 0.4}), &json!({"min": 0.3})), Some(json!({"min": 0.7})));
+        assert_eq!(sum_values(&Value::Null, &Value::Null), Some(Value::Null));
+        assert_eq!(sum_values(&json!({"option": 3}), &json!({"option": 3})), Some(json!({"option": 3})));
+        assert_eq!(sum_values(&json!({"min": 10.0}), &json!({"max": -5.0})), None);
+        assert_eq!(merc_stat_text("상위 효과 범위 증가 (등급: 3)"), "상위 효과 범위 증가 (3등급)");
+        assert_eq!(merc_stat_text("원소 약화"), "원소 약화");
+        assert!(is_merc_support("냉기 추가 (등급: 2)") && !is_merc_support("화염 벽"));
+        // 주소에 넣는 쿼리: 따옴표·한글은 인코딩, 괄호·콜론·쉼표는 그대로 (주소 길이를 아낀다)
+        assert_eq!(q_param(&json!({"a": "가 b"})), "{%22a%22:%22%EA%B0%80%20b%22}");
+    }
+
+    #[test]
+    fn iso_time() {
+        assert_eq!(parse_iso("1970-01-02T00:00:00Z"), Some(86400.0));
+        assert_eq!(parse_iso("2026-11-16T05:00:00Z"), Some(1794805200.0));
+    }
+
+    #[test]
+    fn short_numbers() {
+        assert_eq!(short_num(1234.4), "1,234");
+        assert_eq!(short_num(12.34), "12.3");
+        assert_eq!(short_num(1.50), "1.5");
+        assert_eq!(comma1(1234.56), "1,234.6");
+    }
+}
+
+/// 파이썬판과 맞대어 보기: SAMPLES_DIR의 아이템 글(poe1_*.txt / poe2_*.txt)마다 옵션 목록과
+/// 여러 선택 조합의 쿼리를 만들어 SAMPLES_DIR/rust_queries.json에 쓴다. 정의 데이터는 CACHE_DIR.
+/// `cargo test --release dump_queries -- --ignored`
+#[cfg(test)]
+mod compare {
+    use super::*;
+    use crate::cache::Cache;
+
+    #[test]
+    #[ignore]
+    fn dump_queries() {
+        let (Ok(dir), Ok(cache_dir)) = (std::env::var("SAMPLES_DIR"), std::env::var("CACHE_DIR")) else { return };
+        let cache = Cache::new(std::path::PathBuf::from(cache_dir));
+        let defs1 = Defs::load(None, &cache, Game::Poe1, None).expect("poe1 정의");
+        let defs2 = Defs::load(None, &cache, Game::Poe2, None).expect("poe2 정의");
+        let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "txt")).collect();
+        names.sort();
+        let mut out = Map::new();
+        for path in names {
+            let key = path.file_stem().unwrap().to_string_lossy().to_string();
+            let game = if key.starts_with("poe2") { Game::Poe2 } else { Game::Poe1 };
+            let defs = if game == Game::Poe2 { &defs2 } else { &defs1 };
+            let text = std::fs::read_to_string(&path).unwrap();
+            let Ok(item) = crate::item::parse(&text, game) else { continue };
+            let mods: Vec<String> = mod_options(defs, &item).into_iter().map(|m| m.0).collect();
+            let dps: Vec<String> = dps_targets(&item).into_iter().map(|d| d.0.to_string()).collect();
+            let default = default_selection(defs, &item);
+            let set = |extra: &[&str], base: &BTreeSet<String>| -> BTreeSet<String> {
+                base.iter().cloned().chain(extra.iter().map(|s| s.to_string())).collect()
+            };
+            let mods_ref: Vec<&str> = mods.iter().map(String::as_str).collect();
+            let dps_ref: Vec<&str> = dps.iter().map(String::as_str).collect();
+            let empty = BTreeSet::new();
+            let mut extra5 = vec!["ilvl", "links"];
+            extra5.extend(dps_ref.iter());
+            let cases: Vec<(&str, BTreeSet<String>, Variant)> = vec![
+                ("default", default.clone(), Variant::Auto),
+                ("default+mods", set(&mods_ref, &default), Variant::Auto),
+                ("base+mods/global", set(&mods_ref, &set(&["base"], &empty)), Variant::Global),
+                ("base+mods/local", set(&mods_ref, &set(&["base"], &empty)), Variant::Local),
+                ("default+ilvl+links+dps", set(&extra5, &default), Variant::Auto),
+                ("hand+mods", set(&mods_ref, &set(&["hand"], &empty)), Variant::Auto),
+            ];
+            let mut row = Map::new();
+            row.insert("available".into(), json!(available_options(&item)));
+            row.insert("scope".into(), json!(scope_options(defs, &item)));
+            row.insert("dps".into(), json!(dps_options(&item)));
+            row.insert("mods".into(), json!(mod_options(defs, &item).into_iter().map(|m| (m.0, m.1, m.3)).collect::<Vec<_>>()));
+            for (name, sel, variant) in cases {
+                let (q, info) = build_query(defs, &item, &sel, "securable", variant);
+                row.insert(name.into(), json!({"query": q, "title": info.title, "criteria": info.criteria,
+                                               "note": info.note, "used_local": info.used_local,
+                                               "unmatched": info.unmatched}));
+            }
+            out.insert(key, Value::Object(row));
+        }
+        std::fs::write(std::path::Path::new(&dir).join("rust_queries.json"),
+                       serde_json::to_string(&Value::Object(out)).unwrap()).unwrap();
+    }
+}
+
+/// 게임 데이터(옵션 문구 틀·클립보드 문구)를 켠 판과 끈 판(기존) 맞대어 보기.
+///   A. 줄 단위 전수: 문구 틀의 모든 한글 문장에 숫자를 넣어 게임에 보이는 모양의 줄을 만들고,
+///      기존 대조와 새 대조가 고르는 거래소 스탯(과 부호)을 한 줄씩 비교한다.
+///   B. 아이템 단위: SAMPLES_DIR의 아이템 글마다 파싱 결과와 여러 선택 조합의 쿼리 전체를 비교한다.
+/// 결과는 CMP_DIR/client_compare_{poe1,poe2}.txt
+/// `CACHE_DIR=… SAMPLES_DIR=… CMP_DIR=… POE1_GGPK=… POE2_GGPK=… cargo test --release client_vs_old -- --ignored --nocapture`
+#[cfg(test)]
+mod client_compare {
+    use super::*;
+    use crate::cache::Cache;
+    use crate::labels::Labels;
+    use std::collections::HashMap;
+    use std::fmt::Write as _;
+
+    /// 문구 틀 문장 → 게임에 보이는 줄 ('#'마다 7, 13, 21 …)
+    fn render(text: &str) -> String {
+        let nums = ["7", "13", "21", "34", "55"];
+        let mut out = String::new();
+        let mut k = 0;
+        for ch in text.chars() {
+            if ch == '#' {
+                out.push_str(nums[k.min(nums.len() - 1)]);
+                k += 1;
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    /// 실제 거래소(POE2): 훼손 옵션이 어느 구역으로 잡히는지, 룬 옵션이 검색되는지 (리그 목록 1 + 검색 4 + 매물 1)
+    /// `LIVE2=1 [LEAGUE=…] cargo test --release live_desecrated -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_desecrated() {
+        if std::env::var("LIVE2").is_err() {
+            return;
+        }
+        let http = Http::new("").unwrap();
+        let leagues = http.trade_get("/api/trade2/data/leagues").expect("리그 목록");
+        let ids: Vec<String> =
+            leagues["result"].as_array().into_iter().flatten().filter_map(|l| l["id"].as_str().map(str::to_string)).collect();
+        println!("리그 {ids:?}");
+        let league = std::env::var("LEAGUE")
+            .ok()
+            .or_else(|| ids.iter().find(|l| !l.contains("Standard") && !l.starts_with("HC") && !l.contains("Hardcore")).cloned())
+            .expect("리그");
+        println!("고른 리그 {league}");
+        let x = "stat_2505884597"; // 피해의 #%를 추가 냉기 피해로 획득
+        // 마법봉·22 이상으로 좁혀 상한(10000)에 안 걸리게
+        let v = json!({"min": 22});
+        let cases: Vec<(&str, Vec<Value>)> = vec![
+            ("훼손만", vec![json!({"id": format!("desecrated.{x}"), "value": v})]),
+            ("일반만", vec![json!({"id": format!("explicit.{x}"), "value": v})]),
+            ("훼손+일반 동시", vec![json!({"id": format!("desecrated.{x}"), "value": v}), json!({"id": format!("explicit.{x}"), "value": v})]),
+            ("룬 마나 최대치 75 이상", vec![json!({"id": "rune.stat_1050105434", "value": {"min": 75}})]),
+        ];
+        let mut first_desecrated: Option<(String, Vec<String>)> = None;
+        for (name, filters) in cases {
+            let q = json!({"query": {"status": {"option": "securable"}, "stats": [{"type": "and", "filters": filters}],
+                "filters": {"type_filters": {"filters": {"category": {"option": "weapon.wand"}}}}}, "sort": {"price": "asc"}});
+            match search(&http, Game::Poe2, &league, &q) {
+                Ok((qid, ids, total)) => {
+                    println!("{name}: {total}개");
+                    if name == "훼손만" && !ids.is_empty() {
+                        first_desecrated = Some((qid, ids.into_iter().take(2).collect()));
+                    }
+                }
+                Err(e) => println!("{name}: 오류 {e}"),
+            }
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+        // 훼손 옵션이 붙은 매물의 옵션 칸 이름 (explicitMods에 들어 있는지, 따로 있는지)
+        if let Some((qid, ids)) = first_desecrated {
+            let realm = if POE2_REALM.load(Ordering::Relaxed) == 1 { "&realm=poe2" } else { "" };
+            let data = http.trade_get(&format!("/api/trade2/fetch/{}?query={qid}{realm}", ids.join(","))).expect("매물");
+            for row in data["result"].as_array().into_iter().flatten() {
+                let item = &row["item"];
+                let keys: Vec<&String> = item.as_object().map(|o| o.keys().filter(|k| k.ends_with("Mods")).collect()).unwrap_or_default();
+                println!("매물 {} 옵션 칸 {keys:?}", item["typeLine"]);
+                for k in &keys {
+                    println!("  {k}: {}", item[k.as_str()]);
+                }
+                println!("  extended.mods 칸 {:?}", item["extended"]["mods"].as_object().map(|o| o.keys().collect::<Vec<_>>()));
+                println!("  extended.hashes {}", item["extended"]["hashes"]);
+            }
+        }
+    }
+
+    /// 실제 거래소: 방어 수치 필터가 20퀄 환산값인지, 우리 환산(로컬 % 증가 포함)이 맞는지, 타락도 환산하는지.
+    /// 게임마다: 퀄 5 이하 희귀 갑옷(옵션 있음) / 퀄 5 이하 타락 갑옷을 방어도 범위로 찾아, 매물의 값·퀄리티·옵션으로
+    /// 아이템 글을 만들어 defence_targets가 낸 값이 그 범위에 드는지 본다 (리그 목록 1 + (검색 1 + 매물 1) × 2)
+    /// `LIVE_DEF=1 cargo test --release live_defence -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_defence() {
+        if std::env::var("LIVE_DEF").is_err() {
+            return;
+        }
+        let http = Http::new("").unwrap();
+        for (game, api, group) in [(Game::Poe1, "trade", "armour_filters"), (Game::Poe2, "trade2", "equipment_filters")] {
+            let leagues = http.trade_get(&format!("/api/{api}/data/leagues")).expect("리그 목록");
+            let league = leagues["result"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|l| l["id"].as_str())
+                .find(|l| !l.contains("Standard") && !l.starts_with("HC") && !l.contains("Hardcore"))
+                .unwrap()
+                .to_string();
+            let (lo, hi) = if game == Game::Poe1 { (900, 1000) } else { (400, 460) };
+            for corrupted in [false, true] {
+                let mut filters = json!({
+                    "type_filters": {"filters": {"category": {"option": "armour.chest"}, "rarity": {"option": "rare"}}},
+                    "misc_filters": {"filters": {"quality": {"max": 5}, "corrupted": {"option": if corrupted { "true" } else { "false" }}}},
+                });
+                filters[group] = json!({"filters": {"ar": {"min": lo, "max": hi}}});
+                let q = json!({"query": {"status": {"option": "securable"}, "filters": filters}, "sort": {"price": "asc"}});
+                println!("== {} {league} 타락 {corrupted}: 방어도 {lo}~{hi}, 퀄리티 5 이하 희귀", game.label());
+                let (qid, ids, total) = match search(&http, game, &league, &q) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        println!("오류 {e}");
+                        continue;
+                    }
+                };
+                println!("매물 {total}개");
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let ids: Vec<String> = ids.into_iter().take(10).collect();
+                if ids.is_empty() {
+                    continue;
+                }
+                let path = if game == Game::Poe1 {
+                    format!("/api/trade/fetch/{}?query={qid}", ids.join(","))
+                } else {
+                    let realm = if POE2_REALM.load(Ordering::Relaxed) == 1 { "&realm=poe2" } else { "" };
+                    format!("/api/trade2/fetch/{}?query={qid}{realm}", ids.join(","))
+                };
+                let data = http.trade_get(&path).expect("매물");
+                let (mut inside, mut n) = (0, 0);
+                for row in data["result"].as_array().into_iter().flatten() {
+                    let it = &row["item"];
+                    let prop = |name: &str| -> Option<String> {
+                        it["properties"].as_array()?.iter().find_map(|p| {
+                            let nm = strip_markup_simple(p["name"].as_str()?);
+                            (nm == name).then(|| p["values"][0][0].as_str().unwrap_or("").to_string())
+                        })
+                    };
+                    let (Some(ar), Some(ql)) = (prop("방어도"), prop("퀄리티")) else { continue };
+                    let mods: Vec<String> = ["implicitMods", "explicitMods", "fracturedMods", "craftedMods", "runeMods"]
+                        .iter()
+                        .flat_map(|k| it[*k].as_array().cloned().unwrap_or_default())
+                        .filter_map(|m| m.as_str().map(strip_markup_simple).or_else(|| m["description"].as_str().map(strip_markup_simple)))
+                        .collect();
+                    let text = format!(
+                        "아이템 종류: 갑옷\n아이템 희귀도: 희귀\n시험\n{}\n--------\n퀄리티: {ql}\n방어도: {ar}\n--------\n{{ 접두어 속성 부여 }}\n{}\n{}",
+                        it["typeLine"].as_str().unwrap_or(""),
+                        mods.join("\n"),
+                        if corrupted { "--------\n타락\n" } else { "" }
+                    );
+                    let parsed = crate::item::parse(&text, game).unwrap();
+                    let t = defence_targets(&parsed);
+                    let v = t.iter().find(|x| x.0 == "ar").map(|x| x.2).unwrap_or(0.0);
+                    let ok = (lo as f64 - 1.0..=hi as f64).contains(&v);
+                    n += 1;
+                    inside += ok as usize;
+                    println!("  {} 퀄 {ql} 방어도 {ar} → 환산 {v} {} | {:?}", it["typeLine"], if ok { "범위 안" } else { "범위 밖" },
+                        mods.iter().filter(|m| m.contains("방어도") || m.contains("회피") || m.contains("에너지 보호막")).collect::<Vec<_>>());
+                }
+                println!("  → 범위 안 {inside}/{n}");
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        }
+    }
+
+    /// '[Armour|방어도]' → '방어도'
+    fn strip_markup_simple(s: &str) -> String {
+        let mut out = String::new();
+        let mut rest = s;
+        while let Some(i) = rest.find('[') {
+            out.push_str(&rest[..i]);
+            let Some(j) = rest[i..].find(']') else { break };
+            let inner = &rest[i + 1..i + j];
+            out.push_str(inner.rsplit('|').next().unwrap_or(inner));
+            rest = &rest[i + j + 1..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// 실제 거래소(POE2): '스킬 부여' 조건의 값이 스킬 레벨인지 (검색 3번)
+    /// `LIVE2=1 [LEAGUE=…] cargo test --release live_skill -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_skill() {
+        if std::env::var("LIVE2").is_err() {
+            return;
+        }
+        let http = Http::new("").unwrap();
+        let league = std::env::var("LEAGUE").unwrap_or_else(|_| "Forbidden Rites".into());
+        for (name, value) in [("값 없음", None), ("14 이상", Some(14)), ("30 이상", Some(30))] {
+            let mut f = json!({"id": "skill.galvanic_field"});
+            if let Some(v) = value {
+                f["value"] = json!({"min": v});
+            }
+            let q = json!({"query": {"status": {"option": "securable"}, "stats": [{"type": "and", "filters": [f]}],
+                "filters": {"type_filters": {"filters": {"category": {"option": "weapon.wand"}}}}}, "sort": {"price": "asc"}});
+            match search(&http, Game::Poe2, &league, &q) {
+                Ok((_, _, total)) => println!("충격장 {name}: {total}개"),
+                Err(e) => println!("충격장 {name}: 오류 {e}"),
+            }
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+    }
+
+    /// 실제 거래소: 힘줄 절단 지도 옵션을 값 없이 / 100 이상으로 (요청 2번)
+    /// `LEAGUE=… cargo test --release live_maim -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_maim() {
+        let Ok(league) = std::env::var("LEAGUE") else { return };
+        let http = Http::new("").unwrap();
+        for value in [None, Some(100.0)] {
+            let mut f = json!({"id": "explicit.stat_4164174520"});
+            if let Some(v) = value {
+                f["value"] = json!({"min": v});
+            }
+            let q = json!({"query": {"status": {"option": "securable"}, "stats": [{"type": "and", "filters": [f]}]}, "sort": {"price": "asc"}});
+            match search(&http, Game::Poe1, &league, &q) {
+                Ok((_, _, total)) => println!("값 {value:?}: {total}개"),
+                Err(e) => println!("값 {value:?}: 오류 {e}"),
+            }
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn client_vs_old() {
+        let (Ok(cache_dir), Ok(out_dir)) = (std::env::var("CACHE_DIR"), std::env::var("CMP_DIR")) else { return };
+        let samples = std::env::var("SAMPLES_DIR").ok();
+        let cache = Cache::new(std::path::PathBuf::from(cache_dir));
+        for (game, env) in [(Game::Poe1, "POE1_GGPK"), (Game::Poe2, "POE2_GGPK")] {
+            let Ok(ggpk) = std::env::var(env) else { continue };
+            let defs = Defs::load(None, &cache, game, None).expect("정의");
+            let data = crate::client::extract(std::path::Path::new(&ggpk), game).expect("게임 데이터");
+            let labels = Labels::with_client(&data.labels);
+            let sd = crate::statdesc::StatDesc::new(data.stats);
+            let mut rep = String::new();
+
+            // ---------- A. 줄 단위 ----------
+            let mut lines: Vec<String> = Vec::new();
+            let mut seen = HashSet::new();
+            for d in sd.all() {
+                for l in &d.0 {
+                    let g = render(&l.0);
+                    if seen.insert(g.clone()) {
+                        lines.push(g);
+                    }
+                }
+            }
+            let _ = writeln!(rep, "== {} 줄 단위: 문구 틀 문장 {}개 → 서로 다른 줄 {}개", game.label(), sd.len(), lines.len());
+            for section in ["explicit", "implicit", "enchant"] {
+                let Some(t) = defs.stats.get(section) else { continue };
+                let text_of: HashMap<&str, &str> = t.raw.iter().map(|(k, v)| (v.as_str(), k.as_str())).collect();
+                let show = |r: &Option<Hit>| match r {
+                    None => "없음".to_string(),
+                    Some(h) => format!(
+                        "{}{}{}{} 「{}」",
+                        h.sid,
+                        if h.local { " 로컬" } else { "" },
+                        if h.negated { " 부호반대" } else { "" },
+                        h.value.map(|v| format!(" 값 {v}")).unwrap_or_default(),
+                        text_of.get(h.sid.as_str()).copied().unwrap_or("?")
+                    ),
+                };
+                for use_local in [false, true] {
+                    let (mut same, mut new_only, mut old_only) = (0, Vec::new(), Vec::new());
+                    let (mut differ, mut neg_only) = (Vec::new(), Vec::new());
+                    let mut both_none = 0;
+                    for line in &lines {
+                        let old = lookup_stat(t, line, use_local, None, None);
+                        let new = lookup_stat(t, line, use_local, None, Some(&sd));
+                        match (&old, &new) {
+                            (None, None) => both_none += 1,
+                            (Some(_), None) => old_only.push(format!("{line}\n      기존 {}", show(&old))),
+                            (None, Some(_)) => new_only.push(format!("{line}\n      새로 {}", show(&new))),
+                            (Some(a), Some(b)) if a == b => same += 1,
+                            (Some(a), Some(b)) if a.sid == b.sid && a.local == b.local => {
+                                neg_only.push(format!("{line}\n      기존 {}\n      새로 {}", show(&old), show(&new)))
+                            }
+                            _ => differ.push(format!("{line}\n      기존 {}\n      새로 {}", show(&old), show(&new))),
+                        }
+                    }
+                    let _ = writeln!(
+                        rep,
+                        "\n-- 구역 {section}{}: 같음 {same} · 둘 다 못 찾음 {both_none} · 새로만 찾음 {} · 기존만 찾음 {} · 스탯 다름 {} · 부호·값 다름 {}",
+                        if use_local { " (로컬 우선)" } else { "" },
+                        new_only.len(),
+                        old_only.len(),
+                        differ.len(),
+                        neg_only.len()
+                    );
+                    for (title, list, cap) in
+                        [("기존만 찾음", &old_only, 400), ("스탯 다름", &differ, 400), ("부호·값 다름", &neg_only, 400), ("새로만 찾음", &new_only, 400)]
+                    {
+                        if list.is_empty() {
+                            continue;
+                        }
+                        let _ = writeln!(rep, "  [{title}] (앞 {}개)", list.len().min(cap));
+                        for x in list.iter().take(cap) {
+                            let _ = writeln!(rep, "    {x}");
+                        }
+                    }
+                }
+            }
+
+            // ---------- B. 아이템 단위 ----------
+            if let Some(dir) = &samples {
+                let mut paths: Vec<_> = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).collect();
+                paths.retain(|p| p.extension().is_some_and(|x| x == "txt") && p.file_name().unwrap().to_string_lossy().starts_with(crate::defs::game_key(game)));
+                paths.sort();
+                let (mut same_items, mut diff_items) = (0, 0);
+                let _ = writeln!(rep, "\n== {} 아이템 단위: {}개", game.label(), paths.len());
+                for path in paths {
+                    let key = path.file_stem().unwrap().to_string_lossy().to_string();
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let old_item = crate::item::parse_with(&text, game, &Labels::default());
+                    let new_item = crate::item::parse_with(&text, game, &labels);
+                    let (Ok(oi), Ok(ni)) = (old_item, new_item) else {
+                        let _ = writeln!(rep, "  {key}: 파싱 안 됨 (양쪽 같은지만 확인)");
+                        continue;
+                    };
+                    let mut diffs: Vec<String> = Vec::new();
+                    let summary = |it: &ParsedItem| {
+                        format!(
+                            "{:?} {:?}",
+                            (&it.rarity, &it.name, &it.base_type, it.item_level, it.map_tier, it.gem_level, it.gem_quality, &it.mod_groups,
+                             &it.implicit_mods, &it.fractured_mods, &it.enchant_mods),
+                            (&it.explicit_groups, &it.merc_mods, &it.sockets, &it.prop_labels, it.phys, &it.ele, it.chaos, it.aps,
+                             it.quality, it.corrupted)
+                        )
+                    };
+                    let (so, sn) = (summary(&oi), summary(&ni));
+                    if so != sn {
+                        diffs.push(format!("파싱 결과 다름\n      기존 {so}\n      새로 {sn}"));
+                    }
+                    let mods_o: Vec<String> = mod_options_with(&defs, &oi, None).into_iter().map(|m| m.0).collect();
+                    let mods_n: Vec<String> = mod_options_with(&defs, &ni, Some(&sd)).into_iter().map(|m| m.0).collect();
+                    if mods_o != mods_n {
+                        diffs.push(format!("옵션 목록 다름: 기존 {mods_o:?} / 새로 {mods_n:?}"));
+                    }
+                    let default = default_selection(&defs, &ni);
+                    let with = |extra: &[String], base: &BTreeSet<String>| -> BTreeSet<String> {
+                        base.iter().cloned().chain(extra.iter().cloned()).collect()
+                    };
+                    let mut dps: Vec<String> = dps_targets(&ni).into_iter().map(|d| d.0.to_string()).collect();
+                    dps.extend(["ilvl".to_string(), "links".to_string()]);
+                    let base: BTreeSet<String> = ["base".to_string()].into_iter().collect();
+                    let cases: Vec<(&str, BTreeSet<String>, Variant)> = vec![
+                        ("default", default.clone(), Variant::Auto),
+                        ("default+mods", with(&mods_n, &default), Variant::Auto),
+                        ("base+mods/global", with(&mods_n, &base), Variant::Global),
+                        ("base+mods/local", with(&mods_n, &base), Variant::Local),
+                        ("default+ilvl+links+dps", with(&dps, &default), Variant::Auto),
+                    ];
+                    for (name, sel, variant) in cases {
+                        let (qo, io) = build_query_with(&defs, &oi, &sel, "securable", variant, None, None);
+                        let (qn, inn) = build_query_with(&defs, &ni, &sel, "securable", variant, Some(&sd), None);
+                        if qo != qn || io.criteria != inn.criteria || io.unmatched != inn.unmatched {
+                            diffs.push(format!(
+                                "쿼리 다름 [{name}]\n      기존 조건 {:?} 못찾음 {:?}\n      새로 조건 {:?} 못찾음 {:?}\n      기존 {}\n      새로 {}",
+                                io.criteria, io.unmatched, inn.criteria, inn.unmatched, qo["query"]["stats"], qn["query"]["stats"]
+                            ));
+                        }
+                    }
+                    if diffs.is_empty() {
+                        same_items += 1;
+                        let _ = writeln!(rep, "  {key}: 같음");
+                    } else {
+                        diff_items += 1;
+                        let _ = writeln!(rep, "  {key}: 다름 {}건", diffs.len());
+                        for d in diffs {
+                            let _ = writeln!(rep, "    {d}");
+                        }
+                    }
+                }
+                let _ = writeln!(rep, "  → 같음 {same_items} · 다름 {diff_items}");
+            }
+            let path = std::path::Path::new(&out_dir).join(format!("client_compare_{}.txt", crate::defs::game_key(game)));
+            std::fs::write(&path, &rep).unwrap();
+            // 요약만 화면에
+            for l in rep.lines().filter(|l| l.starts_with("==") || l.starts_with("-- ") || l.contains("→ 같음")) {
+                println!("{l}");
+            }
+        }
+    }
+}
+
+/// 세 방식 맞대어 보기: 기존 대조 / 한글 문구 틀(지금) / 영어 대응표(+못 찾으면 한글 문구 틀).
+/// EN_STATS 폴더에 글로벌 거래소 영어 사전(trade.json = POE1, trade2.json = POE2)을 둔다.
+/// 결과는 CMP_DIR/en_compare_{poe1,poe2}.txt
+/// `CACHE_DIR=… CMP_DIR=… EN_STATS=… SAMPLES_DIR=… POE1_GGPK=… POE2_GGPK=… cargo test --release en_vs_ko -- --ignored --nocapture`
+#[cfg(test)]
+mod en_compare {
+    use super::*;
+    use crate::cache::Cache;
+    use crate::labels::Labels;
+    use std::fmt::Write as _;
+
+    /// 영어 거래소 사전 파일(받은 그대로, {"result": [...]}) → 구역별 사전
+    fn en_tables(path: &std::path::Path) -> HashMap<String, StatTables> {
+        let v: Value = serde_json::from_slice(&std::fs::read(path).expect("영어 사전")).unwrap();
+        crate::defs::en_tables(&v["result"].to_string())
+    }
+
+    fn render(text: &str) -> String {
+        let nums = ["7", "13", "21", "34", "55"];
+        let mut out = String::new();
+        let mut k = 0;
+        for ch in text.chars() {
+            if ch == '#' {
+                out.push_str(nums[k.min(nums.len() - 1)]);
+                k += 1;
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    #[test]
+    #[ignore]
+    fn en_vs_ko() {
+        let (Ok(cache_dir), Ok(out_dir), Ok(en_dir)) =
+            (std::env::var("CACHE_DIR"), std::env::var("CMP_DIR"), std::env::var("EN_STATS"))
+        else {
+            return;
+        };
+        let samples = std::env::var("SAMPLES_DIR").ok();
+        let cache = Cache::new(std::path::PathBuf::from(cache_dir));
+        for (game, env, en_file) in [(Game::Poe1, "POE1_GGPK", "trade.json"), (Game::Poe2, "POE2_GGPK", "trade2.json")] {
+            let Ok(ggpk) = std::env::var(env) else { continue };
+            let defs = Defs::load(None, &cache, game, None).expect("정의");
+            let data = crate::client::extract(std::path::Path::new(&ggpk), game).expect("게임 데이터");
+            let labels = Labels::with_client(&data.labels);
+            let sd = crate::statdesc::StatDesc::new(data.stats);
+            let en = en_tables(&std::path::Path::new(&en_dir).join(en_file));
+            let mut rep = String::new();
+            let mut lines: Vec<String> = Vec::new();
+            let mut seen = HashSet::new();
+            for d in sd.all() {
+                for l in &d.0 {
+                    let g = render(&l.0);
+                    if seen.insert(g.clone()) {
+                        lines.push(g);
+                    }
+                }
+            }
+            let _ = writeln!(rep, "== {} 줄 {}개", game.label(), lines.len());
+            for section in ["explicit", "implicit", "enchant"] {
+                let (Some(t), Some(et)) = (defs.stats.get(section), en.get(section)) else { continue };
+                let text_of = |sid: &str| t.text_of.get(sid).map(String::as_str).unwrap_or("?").to_string();
+                let show = |r: &Option<Hit>| match r {
+                    None => "없음".to_string(),
+                    Some(h) => format!(
+                        "{}{}{}{} 「{}」",
+                        h.sid,
+                        if h.local { " 로컬" } else { "" },
+                        if h.negated { " 부호반대" } else { "" },
+                        h.value.map(|v| format!(" 값 {v}")).unwrap_or_default(),
+                        text_of(&h.sid)
+                    ),
+                };
+                for use_local in [false, true] {
+                    // 쌍마다: 같음 · 뒤만 찾음 · 앞만 찾음 · 스탯 다름 · 로컬만 다름 · 부호·값 다름
+                    let mut tallies: Vec<(&str, [usize; 6], Vec<String>)> =
+                        vec![("기존→영어", [0; 6], Vec::new()), ("한글→영어", [0; 6], Vec::new())];
+                    let mut en_used = 0;
+                    for line in &lines {
+                        let old = lookup_stat(t, line, use_local, None, None);
+                        let ko = lookup_stat(t, line, use_local, None, Some(&sd));
+                        let by_en = lookup_en(t, et, line, use_local, None, &sd);
+                        if by_en.is_some() {
+                            en_used += 1;
+                        }
+                        let new = by_en.or_else(|| ko.clone());
+                        for (k, before) in [(0usize, &old), (1, &ko)] {
+                            let slot = match (before, &new) {
+                                (None, None) => continue,
+                                (Some(a), Some(b)) if a == b => 0,
+                                (None, Some(_)) => 1,
+                                (Some(_), None) => 2,
+                                (Some(a), Some(b)) if a.sid != b.sid && t.text_of.get(&a.sid) == t.text_of.get(&b.sid) => 4,
+                                (Some(a), Some(b)) if a.sid != b.sid => 3,
+                                _ => 5,
+                            };
+                            tallies[k].1[slot] += 1;
+                            if slot != 0 && (k == 1 || slot != 1) {
+                                let name = ["", "새로 찾음", "못 찾게 됨", "스탯 다름", "로컬·전역 다름", "부호·값 다름"][slot];
+                                tallies[k].2.push(format!("[{name}] {line}\n      앞 {}\n      뒤 {}", show(before), show(&new)));
+                            }
+                        }
+                    }
+                    let _ = writeln!(rep, "\n-- 구역 {section}{} (영어로 찾은 줄 {en_used})", if use_local { " 로컬 우선" } else { "" });
+                    for (name, c, list) in &tallies {
+                        let _ = writeln!(
+                            rep,
+                            "  {name}: 같음 {} · 새로 찾음 {} · 못 찾게 됨 {} · 스탯 다름 {} · 로컬·전역 다름 {} · 부호·값 다름 {}",
+                            c[0], c[1], c[2], c[3], c[4], c[5]
+                        );
+                        for x in list.iter().take(500) {
+                            let _ = writeln!(rep, "    {x}");
+                        }
+                    }
+                }
+            }
+            // 아이템 단위: 한글 문구 틀 vs 영어 대응표
+            if let Some(dir) = &samples {
+                let mut paths: Vec<_> = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).collect();
+                paths.retain(|p| p.extension().is_some_and(|x| x == "txt") && p.file_name().unwrap().to_string_lossy().starts_with(crate::defs::game_key(game)));
+                paths.sort();
+                let (mut same, mut diff) = (0, 0);
+                let _ = writeln!(rep, "\n== {} 아이템 단위 (한글 문구 틀 → 영어 대응표): {}개", game.label(), paths.len());
+                for path in paths {
+                    let key = path.file_stem().unwrap().to_string_lossy().to_string();
+                    let Ok(it) = crate::item::parse_with(&std::fs::read_to_string(&path).unwrap(), game, &labels) else { continue };
+                    let mods: Vec<String> = mod_options_with(&defs, &it, Some(&sd)).into_iter().map(|m| m.0).collect();
+                    let default = default_selection(&defs, &it);
+                    let base: BTreeSet<String> = ["base".to_string()].into_iter().collect();
+                    let mut diffs = Vec::new();
+                    for (name, sel, variant) in [
+                        ("default+mods", default.iter().cloned().chain(mods.iter().cloned()).collect::<BTreeSet<_>>(), Variant::Auto),
+                        ("base+mods/global", base.iter().cloned().chain(mods.iter().cloned()).collect(), Variant::Global),
+                        ("base+mods/local", base.iter().cloned().chain(mods.iter().cloned()).collect(), Variant::Local),
+                    ] {
+                        let (qa, ia) = build_query_with(&defs, &it, &sel, "securable", variant, Some(&sd), None);
+                        let (qb, ib) = build_query_with(&defs, &it, &sel, "securable", variant, Some(&sd), Some(&en));
+                        if qa != qb || ia.criteria != ib.criteria || ia.unmatched != ib.unmatched {
+                            diffs.push(format!(
+                                "[{name}]\n      한글 조건 {:?} 못찾음 {:?}\n      영어 조건 {:?} 못찾음 {:?}\n      한글 {}\n      영어 {}",
+                                ia.criteria, ia.unmatched, ib.criteria, ib.unmatched, qa["query"]["stats"], qb["query"]["stats"]
+                            ));
+                        }
+                    }
+                    if diffs.is_empty() {
+                        same += 1;
+                        let _ = writeln!(rep, "  {key}: 같음");
+                    } else {
+                        diff += 1;
+                        let _ = writeln!(rep, "  {key}: 다름 {}건", diffs.len());
+                        for d in diffs {
+                            let _ = writeln!(rep, "    {d}");
+                        }
+                    }
+                }
+                let _ = writeln!(rep, "  → 같음 {same} · 다름 {diff}");
+            }
+            std::fs::write(std::path::Path::new(&out_dir).join(format!("en_compare_{}.txt", crate::defs::game_key(game))), &rep).unwrap();
+            for l in rep.lines().filter(|l| l.starts_with("==") || l.starts_with("-- ") || l.starts_with("  기존→") || l.starts_with("  한글→") || l.contains("→ 같음")) {
+                println!("{l}");
+            }
+        }
+    }
+}
+
+/// 아이템 글 파일로 옵션 대조·쿼리를 찍어 본다 (붙여넣은 아이템 확인용).
+/// `CACHE_DIR=… EN_STATS=… POE2_GGPK=… ITEMS=a.txt;b.txt cargo test --release dump_items -- --ignored --nocapture`
+#[cfg(test)]
+mod dump {
+    use super::*;
+    use crate::cache::Cache;
+
+    #[test]
+    #[ignore]
+    fn dump_items() {
+        let (Ok(cache_dir), Ok(items)) = (std::env::var("CACHE_DIR"), std::env::var("ITEMS")) else { return };
+        let cache = Cache::new(std::path::PathBuf::from(cache_dir));
+        for path in items.split(';') {
+            let text = std::fs::read_to_string(path).unwrap();
+            let game = if path.contains("poe2") { Game::Poe2 } else { Game::Poe1 };
+            let defs = Defs::load(None, &cache, game, None).expect("정의");
+            let (ggpk_env, en_file) = if game == Game::Poe2 { ("POE2_GGPK", "trade2.json") } else { ("POE1_GGPK", "trade.json") };
+            let data = crate::client::extract(std::path::Path::new(&std::env::var(ggpk_env).unwrap()), game).unwrap();
+            let labels = crate::labels::Labels::with_client(&data.labels);
+            let sd = crate::statdesc::StatDesc::new(data.stats);
+            let en = std::env::var("EN_STATS").ok().map(|d| {
+                let v: Value = serde_json::from_slice(&std::fs::read(std::path::Path::new(&d).join(en_file)).unwrap()).unwrap();
+                crate::defs::en_tables(&v["result"].to_string())
+            });
+            let it = crate::item::parse_with(&text, game, &labels).unwrap();
+            println!("\n===== {path}");
+            println!("mod_groups {:?}", it.mod_groups);
+            println!("explicit_groups {:?}", it.explicit_groups);
+            println!("implicit {:?} fractured {:?} enchant {:?} tagged {:?}", it.implicit_mods, it.fractured_mods, it.enchant_mods, it.tagged_mods);
+            println!("loose {:?}", it.loose_lines);
+            let mods = mod_options_with(&defs, &it, Some(&sd));
+            for m in &mods {
+                println!("  옵션 {} 「{}」 {}{}", m.0, m.1, m.3, if m.2 { " ✔기본 체크" } else { "" });
+            }
+            let sel: BTreeSet<String> = default_selection(&defs, &it).into_iter().chain(mods.iter().map(|m| m.0.clone())).collect();
+            let (q, info) = build_query_with(&defs, &it, &sel, "securable", Variant::Auto, Some(&sd), en.as_ref());
+            println!("조건 {:?}\n못찾음 {:?}\nstats {}", info.criteria, info.unmatched, q["query"]["stats"]);
+            // 옵션 창 조건 칸 (DIRS=1이면 방향을 하나씩 돌려 본 쿼리도). 실제 앱처럼 전역 문구 틀로
+            if std::env::var("DIRS").is_ok() {
+                let again = crate::client::extract(std::path::Path::new(&std::env::var(ggpk_env).unwrap()), game).unwrap();
+                crate::statdesc::install(game, crate::statdesc::StatDesc::new(again.stats));
+                let mut conds: Vec<_> = mod_conditions(&defs, &it).into_iter().collect();
+                conds.sort_by(|a, b| a.0.cmp(&b.0));
+                for (k, c) in conds {
+                    let label = mods.iter().find(|m| m.0 == k).map(|m| m.1.replace('\n', " / ")).unwrap_or_default();
+                    let mut line =
+                        format!("  조건 칸 {k} 「{label}」 → {} {} (↑ {} / ↓ {}, 기억 {})", if c.dir == Dir::Down { &c.nums.1 } else { &c.nums.0 }, c.dir.arrow(), c.nums.0, c.nums.1, c.mem.0);
+                    for nd in [Dir::Up, Dir::Down, Dir::Any] {
+                        let sel: BTreeSet<String> = [k.clone(), dir_key(&k, nd)].into_iter().collect();
+                        let (q, _) = build_query(&defs, &it, &sel, "securable", Variant::Auto);
+                        let g = &q["query"]["stats"][0]["filters"][0];
+                        line += &format!(" | {} {}", nd.arrow(), if g["value"].is_null() { "값 없음".to_string() } else { g["value"].to_string() });
+                    }
+                    println!("{line}");
+                }
+            }
+        }
+    }
+}
+
+/// 방어 수치 20퀄 환산 (실검색으로 확인한 규칙: 단순 곱셈, POE2 타락은 그대로)
+#[cfg(test)]
+mod defence {
+    use super::*;
+
+    fn chest(game: Game, quality: &str, corrupted: bool) -> ParsedItem {
+        let text = format!(
+            "아이템 종류: 갑옷\n아이템 희귀도: 희귀\n시험\n우수한 고리 갑옷\n--------\n퀄리티: {quality} (augmented)\n방어도: 808 (augmented)\n에너지 보호막: 163 (augmented)\n--------\n아이템 레벨: 84\n--------\n{{ 접두어 속성 부여 \"시험\" (등급: 1) }}\n방어도 및 에너지 보호막 40(39-42)% 증가\n{}",
+            if corrupted { "--------\n타락\n" } else { "" }
+        );
+        crate::item::parse(&text, game).unwrap()
+    }
+
+    #[test]
+    fn q20_defences() {
+        let it = chest(Game::Poe1, "+5%", false);
+        assert_eq!((it.armour, it.energy_shield, it.evasion), (Some(808.0), Some(163.0), None));
+        // 808 × 120/105 = 923.4, 163 × 120/105 = 186.3 — 로컬 40% 증가는 따지지 않는다
+        assert_eq!(defence_targets(&it), vec![("ar", "방어도", 923.0, true), ("es", "에너지 보호막", 186.0, true)]);
+        // POE1 타락도 환산, POE2 타락은 그대로, 20퀄 이상은 그대로
+        assert_eq!(defence_targets(&chest(Game::Poe1, "+5%", true))[0].2, 923.0);
+        assert_eq!(defence_targets(&chest(Game::Poe2, "+5%", true))[0], ("ar", "방어도", 808.0, false));
+        assert_eq!(defence_targets(&chest(Game::Poe1, "+20%", false))[0], ("ar", "방어도", 808.0, false));
+        // 쿼리: POE1 armour_filters, POE2 equipment_filters
+        let defs_less = |game| {
+            let it = chest(game, "+5%", false);
+            let sel: BTreeSet<String> = ["ar".to_string()].into_iter().collect();
+            let mut filters = Map::new();
+            for (key, _, value, _) in defence_targets(&it) {
+                if sel.contains(key) {
+                    set_filter(&mut filters, defence_group(game), key, json!({"min": value}));
+                }
+            }
+            Value::Object(filters)
+        };
+        assert_eq!(defs_less(Game::Poe1), json!({"armour_filters": {"filters": {"ar": {"min": 923.0}}}}));
+        assert_eq!(defs_less(Game::Poe2), json!({"equipment_filters": {"filters": {"ar": {"min": 923.0}}}}));
+    }
+}
+
+/// 전수 점검 (표본 없이 신규 콘텐츠가 빠지는지 미리 보기). 결과는 CMP_DIR/coverage_{poe1,poe2}.txt
+/// 1) 게임 데이터 문구 틀의 모든 한글 문장(숫자를 넣은 것)을 앱의 대조에 넣어, 거래소 구역마다 한 번도 닿지 않은 옵션
+/// 2) 게임 데이터의 아이템 종류 표 → 거래소 카테고리
+/// `CACHE_DIR=… CMP_DIR=… POE1_GGPK=… POE2_GGPK=… [ONLINE=1] cargo test --release coverage -- --ignored --nocapture`
+/// ONLINE이면 하루 지난 거래소 정의를 새로 받는다 (CACHE_DIR은 복사본으로)
+#[cfg(test)]
+mod coverage {
+    use super::*;
+    use crate::cache::Cache;
+    use std::collections::BTreeMap;
+    use std::fmt::Write as _;
+
+    fn render(text: &str) -> String {
+        let nums = ["7", "13", "21", "34", "55"];
+        let mut out = String::new();
+        let mut k = 0;
+        for ch in text.chars() {
+            if ch == '#' {
+                out.push_str(nums[k.min(nums.len() - 1)]);
+                k += 1;
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    #[test]
+    #[ignore]
+    fn coverage() {
+        let (Ok(cache_dir), Ok(out_dir)) = (std::env::var("CACHE_DIR"), std::env::var("CMP_DIR")) else { return };
+        let http = std::env::var("ONLINE").is_ok().then(|| Http::new("").unwrap());
+        let cache = Cache::new(std::path::PathBuf::from(cache_dir));
+        for (game, env) in [(Game::Poe1, "POE1_GGPK"), (Game::Poe2, "POE2_GGPK")] {
+            let Ok(ggpk) = std::env::var(env) else { continue };
+            let ggpk = std::path::Path::new(&ggpk);
+            let defs = Defs::load(http.as_ref(), &cache, game, None).expect("정의");
+            let data = crate::client::extract(ggpk, game).expect("게임 데이터");
+            let sd = crate::statdesc::StatDesc::new(data.stats);
+            let mut rep = String::new();
+
+            // ---------- 1) 옵션 ----------
+            let mut lines: Vec<String> = Vec::new();
+            let mut seen = HashSet::new();
+            let mut en_lines: HashSet<String> = HashSet::new();
+            for d in sd.all() {
+                for l in &d.0 {
+                    let g = render(&l.0);
+                    if seen.insert(g.clone()) {
+                        lines.push(g);
+                    }
+                }
+                for l in &d.2 {
+                    en_lines.insert(loose_nums(&l.0));
+                }
+            }
+            let _ = writeln!(rep, "== {} 옵션: 게임 문장 {}개, 영어 사전 {}", game.label(), lines.len(), if defs.en_stats.is_empty() { "없음" } else { "있음" });
+            let mut sections: Vec<&String> = defs.stats.keys().collect();
+            sections.sort();
+            let mut summary = Vec::new();
+            for section in sections {
+                let t = &defs.stats[section];
+                let et = defs.en_stats.get(section);
+                let mut reached: HashSet<String> = HashSet::new();
+                for line in &lines {
+                    for use_local in [false, true] {
+                        let h = et
+                            .and_then(|et| lookup_en(t, et, line, use_local, None, &sd))
+                            .or_else(|| lookup_stat(t, line, use_local, None, Some(&sd)));
+                        if let Some(h) = h {
+                            reached.insert(h.sid);
+                        }
+                    }
+                }
+                let reached_text: HashSet<&str> = reached.iter().filter_map(|s| t.text_of.get(s).map(String::as_str)).collect();
+                let mut ids: Vec<(&String, &String)> = t.text_of.iter().collect();
+                ids.sort();
+                // 원인별: 같은 문구 다른 번호로 닿음 / 선택지형(id|N) / 영어 사전에 없음 / 게임에 영어 문장 있음(대조 실패) / 게임 문구 틀에 없음
+                let mut by: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+                let mut options_total = 0;
+                for (sid, text) in &ids {
+                    if sid.contains('|') {
+                        options_total += 1;
+                    }
+                    if reached.contains(*sid) {
+                        continue;
+                    }
+                    let en_text = et.and_then(|et| et.text_of.get(*sid));
+                    let why = if sid.contains('|') {
+                        "a 선택지형(id|N)"
+                    } else if reached_text.contains(text.as_str()) {
+                        "b 같은 한글 문구의 다른 번호로 닿음"
+                    } else if en_text.is_none() {
+                        "e 영어 사전에 없음"
+                    } else if en_lines.contains(&loose_nums(en_text.unwrap())) {
+                        "c 게임에 영어 문장 있음 (대조 실패)"
+                    } else {
+                        "d 게임 문구 틀에 없음"
+                    };
+                    by.entry(why).or_default().push(format!("{sid}  「{text}」  en「{}」", en_text.map(String::as_str).unwrap_or("-")));
+                }
+                let total = ids.len();
+                let miss: usize = by.values().map(Vec::len).sum();
+                summary.push(format!(
+                    "  {section}: 전체 {total} (선택지형 {options_total}) · 닿음 {} · 못 닿음 {miss} [{}]",
+                    total - miss,
+                    by.iter().map(|(k, v)| format!("{} {}", &k[2..], v.len())).collect::<Vec<_>>().join(", ")
+                ));
+                let _ = writeln!(rep, "\n-- 구역 {section}");
+                for (why, list) in &by {
+                    let _ = writeln!(rep, "  [{}] {}개", &why[2..], list.len());
+                    for x in list.iter().take(400) {
+                        let _ = writeln!(rep, "    {x}");
+                    }
+                }
+            }
+            let _ = writeln!(rep, "\n== 구역 요약");
+            for x in &summary {
+                let _ = writeln!(rep, "{x}");
+            }
+
+            // ---------- 2) 아이템 종류 ----------
+            let classes = crate::client::table_pairs(ggpk, game, "itemclasses.datc64").expect("아이템 종류 표");
+            let _ = writeln!(rep, "\n== {} 아이템 종류 {}개 → 거래소 카테고리", game.label(), classes.len());
+            let (mut ok, mut none) = (0, Vec::new());
+            for (id, ko) in &classes {
+                match category_of(&defs, ko) {
+                    Some((cid, name)) => {
+                        ok += 1;
+                        let _ = writeln!(rep, "  {id} 「{ko}」 → {cid} ({name})");
+                    }
+                    None => match category_by_class_id(&defs, id).filter(|_| !ko.is_empty()) {
+                        Some((cid, name)) => {
+                            ok += 1;
+                            let _ = writeln!(rep, "  {id} 「{ko}」 → {cid} ({name})  ← 영어 id로");
+                        }
+                        None => none.push(format!("{id} 「{ko}」")),
+                    },
+                }
+            }
+            let _ = writeln!(rep, "  → 이어짐 {ok} · 못 이음 {}", none.len());
+            for x in &none {
+                let _ = writeln!(rep, "  [못 이음] {x}");
+            }
+
+            std::fs::write(std::path::Path::new(&out_dir).join(format!("coverage_{}.txt", crate::defs::game_key(game))), &rep).unwrap();
+            for l in rep.lines().filter(|l| l.starts_with("==") || l.starts_with("  ") && l.contains("전체 ") || l.contains("→ 이어짐")) {
+                println!("{l}");
+            }
+        }
+    }
+}
+
+/// 줄 하나가 어떻게 이어지는지 단계별로 찍는다 (잘못된 연결 추적용)
+/// `CACHE_DIR=… EN_STATS=… POE2_GGPK=… GAME=poe2 SECTION=explicit LINE='경험치 획득 5% 증가' cargo test --release why_line -- --ignored --nocapture`
+#[cfg(test)]
+mod why {
+    use super::*;
+    use crate::cache::Cache;
+
+    #[test]
+    #[ignore]
+    fn why_line() {
+        let (Ok(cache_dir), Ok(line)) = (std::env::var("CACHE_DIR"), std::env::var("LINE")) else { return };
+        let game = if std::env::var("GAME").as_deref() == Ok("poe1") { Game::Poe1 } else { Game::Poe2 };
+        let section = std::env::var("SECTION").unwrap_or_else(|_| "explicit".into());
+        let (ggpk_env, en_file) = if game == Game::Poe2 { ("POE2_GGPK", "trade2.json") } else { ("POE1_GGPK", "trade.json") };
+        let cache = Cache::new(std::path::PathBuf::from(cache_dir));
+        let defs = Defs::load(None, &cache, game, None).unwrap();
+        let sd = crate::statdesc::StatDesc::new(crate::client::extract(std::path::Path::new(&std::env::var(ggpk_env).unwrap()), game).unwrap().stats);
+        let v: Value = serde_json::from_slice(&std::fs::read(std::path::Path::new(&std::env::var("EN_STATS").unwrap()).join(en_file)).unwrap()).unwrap();
+        let en = crate::defs::en_tables(&v["result"].to_string());
+        let t = &defs.stats[&section];
+        let et = &en[&section];
+        println!("줄 「{line}」 구역 {section}");
+        println!("글자 그대로: {:?}", lookup_exact(t, &line, false, None));
+        for (c, neg, val) in sd.candidates(&strip_ranges(&line)) {
+            println!("문구 틀 후보 「{c}」 neg {neg} val {val:?} 겹침 {} 한국 사전 {:?}", t.dup.contains(&c), lookup_exact(t, &c, false, None));
+        }
+        for (d, k) in sd.matches(&strip_ranges(&line)) {
+            let desc = sd.desc(d);
+            println!("항목 {d} 문장 {k} local {} n {} 영어 {:?}", desc.4, desc.5, desc.2.iter().map(|l| (&l.0, l.1, &l.4)).collect::<Vec<_>>());
+            println!("  한글 {:?}", desc.0.iter().map(|l| (&l.0, l.1, &l.4)).collect::<Vec<_>>());
+            for e in &desc.2 {
+                println!("  영어 「{}」 → raw {:?} norm {:?} local {:?}", e.0, et.raw.get(&e.0), et.norm.get(&norm_nums(&e.0)), et.local.get(&e.0));
+            }
+        }
+        println!("영어 대응표 결과: {:?}", lookup_en(t, et, &line, false, None, &sd));
+        println!("한글 문구 틀 결과: {:?}", lookup_stat(t, &line, false, None, Some(&sd)));
+    }
+}
+
+/// 실제 거래소: 번호마다 매물 몇 개를 받아 그 번호가 붙은 문장·아이템 종류를 본다 (겹치는 번호 짝의 정답 확인)
+/// `LIVE_IDS='explicit.stat_57434274;explicit.stat_3666934677' GAME=poe2 cargo test --release live_ids -- --ignored --nocapture`
+#[cfg(test)]
+mod live_ids {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn live_ids() {
+        let Ok(ids) = std::env::var("LIVE_IDS") else { return };
+        let game = if std::env::var("GAME").as_deref() == Ok("poe1") { Game::Poe1 } else { Game::Poe2 };
+        let api = if game == Game::Poe1 { "trade" } else { "trade2" };
+        let http = Http::new("").unwrap();
+        let leagues = http.trade_get(&format!("/api/{api}/data/leagues")).expect("리그 목록");
+        let league = leagues["result"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l["id"].as_str())
+            .find(|l| !l.contains("Standard") && !l.starts_with("HC") && !l.contains("Hardcore"))
+            .unwrap()
+            .to_string();
+        for sid in ids.split(';') {
+            let q = json!({"query": {"status": {"option": "any"}, "stats": [{"type": "and", "filters": [{"id": sid}]}]}, "sort": {"price": "asc"}});
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let (qid, got, total) = match search(&http, game, &league, &q) {
+                Ok(r) => r,
+                Err(e) => {
+                    println!("{sid}: 오류 {e}");
+                    continue;
+                }
+            };
+            println!("== {sid}: 매물 {total}개");
+            let got: Vec<String> = got.into_iter().take(5).collect();
+            if got.is_empty() {
+                continue;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let path = if game == Game::Poe1 {
+                format!("/api/trade/fetch/{}?query={qid}", got.join(","))
+            } else {
+                let realm = if POE2_REALM.load(Ordering::Relaxed) == 1 { "&realm=poe2" } else { "" };
+                format!("/api/trade2/fetch/{}?query={qid}{realm}", got.join(","))
+            };
+            let data = http.trade_get(&path).expect("매물");
+            let (sec, bare) = sid.split_once('.').unwrap_or(("explicit", sid));
+            for row in data["result"].as_array().into_iter().flatten() {
+                let it = &row["item"];
+                let mods = it[format!("{sec}Mods")].as_array().cloned().unwrap_or_default();
+                let idx: Vec<usize> = it["extended"]["hashes"][sec]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|h| h[0].as_str().is_some_and(|s| s.ends_with(bare)))
+                    .flat_map(|h| h[1].as_array().cloned().unwrap_or_default())
+                    .filter_map(|i| i.as_u64().map(|i| i as usize))
+                    .collect();
+                let text: Vec<String> = idx
+                    .iter()
+                    .filter_map(|&i| mods.get(i))
+                    .map(|m| m.as_str().map(str::to_string).or_else(|| m["description"].as_str().map(str::to_string)).unwrap_or_default())
+                    .collect();
+                println!("  {} ({}) → {:?}", it["typeLine"], it["baseType"], text);
+            }
+        }
+    }
+}
+
+/// 실제 거래소: 쿼리 JSON을 그대로 보내 매물 수를 본다 (';;'로 여러 개)
+/// `LIVE_QUERY='{"query":…};;{…}' GAME=poe2 cargo test --release live_query -- --ignored --nocapture`
+#[cfg(test)]
+mod live_query {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn live_query() {
+        let Ok(qs) = std::env::var("LIVE_QUERY") else { return };
+        let game = if std::env::var("GAME").as_deref() == Ok("poe1") { Game::Poe1 } else { Game::Poe2 };
+        let api = if game == Game::Poe1 { "trade" } else { "trade2" };
+        let http = Http::new("").unwrap();
+        let leagues = http.trade_get(&format!("/api/{api}/data/leagues")).expect("리그 목록");
+        let league = leagues["result"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l["id"].as_str())
+            .find(|l| !l.contains("Standard") && !l.starts_with("HC") && !l.contains("Hardcore"))
+            .unwrap()
+            .to_string();
+        for q in qs.split(";;") {
+            let v: Value = serde_json::from_str(q).expect("쿼리 JSON");
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            match search(&http, game, &league, &v) {
+                Ok((_, _, total)) => println!("{total}개 ← {}", &q[..q.len().min(160)]),
+                Err(e) => println!("오류 {e} ← {}", &q[..q.len().min(160)]),
+            }
+        }
+    }
+}
+
+/// 계산한 번호(새) vs 지금 방식(영어 대응표 → 한글 문구 틀·기존 대조). 문구 틀 모든 문장 × 구역 × 로컬 여부.
+/// 결과는 CMP_DIR/calc_compare_{poe1,poe2}.txt
+/// `CACHE_DIR=… CMP_DIR=… EN_STATS=… POE1_GGPK=… POE2_GGPK=… cargo test --release calc_vs_now -- --ignored --nocapture`
+#[cfg(test)]
+mod calc_compare {
+    use super::*;
+    use crate::cache::Cache;
+    use std::collections::BTreeMap;
+    use std::fmt::Write as _;
+
+    fn render(text: &str) -> String {
+        let nums = ["7", "13", "21", "34", "55"];
+        let mut out = String::new();
+        let mut k = 0;
+        for ch in text.chars() {
+            if ch == '#' {
+                out.push_str(nums[k.min(nums.len() - 1)]);
+                k += 1;
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    #[test]
+    #[ignore]
+    fn calc_vs_now() {
+        let (Ok(cache_dir), Ok(out_dir), Ok(en_dir)) = (std::env::var("CACHE_DIR"), std::env::var("CMP_DIR"), std::env::var("EN_STATS")) else {
+            return;
+        };
+        let cache = Cache::new(std::path::PathBuf::from(cache_dir));
+        for (game, env, en_file) in [(Game::Poe1, "POE1_GGPK", "trade.json"), (Game::Poe2, "POE2_GGPK", "trade2.json")] {
+            let Ok(ggpk) = std::env::var(env) else { continue };
+            let defs = Defs::load(None, &cache, game, None).expect("정의");
+            let sd = crate::statdesc::StatDesc::new(crate::client::extract(std::path::Path::new(&ggpk), game).unwrap().stats);
+            let v: Value = serde_json::from_slice(&std::fs::read(std::path::Path::new(&en_dir).join(en_file)).unwrap()).unwrap();
+            let en = crate::defs::en_tables(&v["result"].to_string());
+            let mut lines: Vec<String> = Vec::new();
+            let mut seen = HashSet::new();
+            for d in sd.all() {
+                for l in &d.0 {
+                    let g = render(&l.0);
+                    if seen.insert(g.clone()) {
+                        lines.push(g);
+                    }
+                }
+            }
+            let mut rep = String::new();
+            let _ = writeln!(rep, "== {} 줄 {}개", game.label(), lines.len());
+            for section in ["explicit", "implicit", "enchant", "fractured", "crafted", "rune", "desecrated"] {
+                let Some(t) = defs.stats.get(section) else { continue };
+                let et = en.get(section);
+                let ko = |s: &str| t.text_of.get(s).cloned().unwrap_or_else(|| "?".into());
+                let ent = |s: &str| et.and_then(|e| e.text_of.get(s)).cloned().unwrap_or_else(|| "-".into());
+                for use_local in [false, true] {
+                    let mut c: BTreeMap<&str, usize> = BTreeMap::new();
+                    let mut list: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+                    for line in &lines {
+                        let now = et
+                            .and_then(|et| lookup_en(t, et, line, use_local, None, &sd))
+                            .or_else(|| lookup_stat(t, line, use_local, None, Some(&sd)));
+                        let calc = lookup_calc(t, line, use_local, None, &sd);
+                        let new = combine_hits(calc, now.clone());
+                        let kind = match (&now, &new) {
+                            (None, None) => continue,
+                            (Some(a), Some(b)) if a.sid == b.sid && a.negated == b.negated && a.value == b.value && b.alts.is_empty() => "같음",
+                            (None, Some(b)) if !b.alts.is_empty() => "새로 찾음 (하나라도 묶음)",
+                            (None, Some(_)) => "새로 찾음",
+                            (Some(_), None) => "못 찾게 됨",
+                            (Some(a), Some(b)) if a.sid == b.sid && !b.alts.is_empty() => "같은 번호 + 다른 후보 묶음",
+                            (Some(a), Some(b)) if b.alts.iter().any(|x| x.0 == a.sid) => "지금 번호가 후보 묶음 안",
+                            (Some(a), Some(b)) if a.sid != b.sid => "번호 다름",
+                            _ => "부호·값 다름",
+                        };
+                        *c.entry(kind).or_default() += 1;
+                        if kind != "같음" {
+                            let show = |h: &Option<Hit>| match h {
+                                None => "없음".to_string(),
+                                Some(h) => format!(
+                                    "{}{}{} 「{}」 en「{}」{}",
+                                    h.sid,
+                                    if h.negated { " 부호반대" } else { "" },
+                                    h.value.map(|v| format!(" 값 {v}")).unwrap_or_default(),
+                                    ko(&h.sid),
+                                    ent(&h.sid),
+                                    if h.alts.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" + 후보 {}", h.alts.iter().map(|a| format!("{}{} en「{}」", a.0, if a.1 { " 부호반대" } else { "" }, ent(&a.0))).collect::<Vec<_>>().join(", "))
+                                    }
+                                ),
+                            };
+                            list.entry(kind).or_default().push(format!("{line}\n        지금 {}\n        계산 {}", show(&now), show(&new)));
+                        }
+                    }
+                    let _ = writeln!(rep, "\n-- {section}{}: {}", if use_local { " 로컬 우선" } else { "" }, c.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(" · "));
+                    for (k, l) in &list {
+                        let _ = writeln!(rep, "   [{k}] {}개", l.len());
+                        for x in l.iter().take(300) {
+                            let _ = writeln!(rep, "      {x}");
+                        }
+                    }
+                }
+            }
+            std::fs::write(std::path::Path::new(&out_dir).join(format!("calc_compare_{}.txt", crate::defs::game_key(game))), &rep).unwrap();
+            for l in rep.lines().filter(|l| l.starts_with("==") || l.starts_with("-- ")) {
+                println!("{l}");
+            }
+        }
+    }
+}
+
+/// 성능 재기: 게임 파일에서 뽑기 / 캐시 읽기 / 대조 색인 / 아이템당 검색 조건 만들기
+/// `PERF_CACHE=<빈 폴더> CACHE_DIR=… EN_STATS=… SAMPLES_DIR=… POE1_GGPK=… POE2_GGPK=… cargo test --release perf_measure -- --ignored --nocapture`
+#[cfg(test)]
+mod perf {
+    use super::*;
+    use crate::cache::Cache;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore]
+    fn perf_measure() {
+        let (Ok(perf_dir), Ok(cache_dir), Ok(samples)) = (std::env::var("PERF_CACHE"), std::env::var("CACHE_DIR"), std::env::var("SAMPLES_DIR")) else {
+            return;
+        };
+        let pc = Cache::new(std::path::PathBuf::from(&perf_dir));
+        let dc = Cache::new(std::path::PathBuf::from(cache_dir));
+        for (game, env, key) in [(Game::Poe1, "POE1_GGPK", "poe1"), (Game::Poe2, "POE2_GGPK", "poe2")] {
+            let Ok(ggpk) = std::env::var(env) else { continue };
+            let ggpk = std::path::PathBuf::from(ggpk);
+            let t = Instant::now();
+            let data = crate::client::rebuild(&pc, game, &ggpk).expect("뽑기");
+            let extract = t.elapsed();
+            drop(data);
+            let t = Instant::now();
+            let data = match crate::client::lookup(&pc, game, ggpk.parent()) {
+                crate::client::Lookup::Fresh(d, _) => d,
+                _ => panic!("캐시가 신선하지 않음"),
+            };
+            let read = t.elapsed();
+            let n = data.stats.len();
+            let t = Instant::now();
+            let sd = crate::statdesc::StatDesc::new(data.stats);
+            let index = t.elapsed();
+            let t = Instant::now();
+            let defs = Defs::load(None, &dc, game, None).expect("정의");
+            let defs_t = t.elapsed();
+            // 아이템당: 파싱 + 옵션 목록 + 모든 옵션 고른 쿼리
+            let mut paths: Vec<_> = std::fs::read_dir(&samples).unwrap().filter_map(|e| e.ok()).map(|e| e.path())
+                .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(key)).collect();
+            paths.sort();
+            let texts: Vec<String> = paths.iter().map(|p| std::fs::read_to_string(p).unwrap()).collect();
+            let en = (!defs.en_stats.is_empty()).then_some(&defs.en_stats);
+            let rounds = 20;
+            let t = Instant::now();
+            let mut lines = 0;
+            for _ in 0..rounds {
+                for text in &texts {
+                    let it = crate::item::parse(text, game).unwrap();
+                    let mods = mod_options_with(&defs, &it, Some(&sd));
+                    lines += mods.len();
+                    let sel: BTreeSet<String> = default_selection(&defs, &it).into_iter().chain(mods.into_iter().map(|m| m.0)).collect();
+                    let _ = build_query_with(&defs, &it, &sel, "securable", Variant::Auto, Some(&sd), en);
+                }
+            }
+            let per_item = t.elapsed() / (rounds * texts.len().max(1)) as u32;
+            let size = std::fs::metadata(std::path::Path::new(&perf_dir).join(crate::client::file_name(game))).map(|m| m.len()).unwrap_or(0);
+            println!(
+                "{}: 게임 파일에서 뽑기 {:.2}초 · 캐시 읽기 {:.2}초 (파일 {:.1}MB, 문구 틀 항목 {n}개) · 대조 색인 {:.3}초 · 거래소 정의 읽기 {:.2}초 · 아이템당 {:.2}ms (표본 {}개, 옵션 {}줄)",
+                game.label(), extract.as_secs_f64(), read.as_secs_f64(), size as f64 / 1e6, index.as_secs_f64(), defs_t.as_secs_f64(),
+                per_item.as_secs_f64() * 1000.0, texts.len(), lines / rounds as usize
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod dir_tests {
+    use super::*;
+
+    #[test]
+    fn flip_uses_other_end_of_tier() {
+        assert_eq!(display_range("스킬의 총 마나 소모 -9(-10--8)"), Some((-10.0, -8.0)));
+        assert_eq!(display_range("시전 속도 26(25-28)% 증가"), Some((25.0, 28.0)));
+        assert_eq!(display_range("화염 저항 +40%"), None);
+        // 레어 '-9(-10--8)': 기존 '최소 -10' → ↓ '최대 -8' (같은 등급 전체), ↑로 두면 그대로
+        let line = "스킬의 총 마나 소모 -9(-10--8)";
+        let mut f = json!({"id": "explicit.stat_3736589033", "value": {"min": -10.0}});
+        apply_dir(&mut f, line, Dir::Down);
+        assert_eq!(f["value"], json!({"max": -8.0}));
+        let mut f = json!({"id": "x", "value": {"min": -10.0}});
+        apply_dir(&mut f, line, Dir::Up);
+        assert_eq!(f["value"], json!({"min": -10.0}));
+        // '30(25-35)% 감소' (거래소 값 -30): 기존 '최대 -25'(25% 이상 감소) → ↓ '최소 -35'(35% 이하 감소)
+        let line = "능력치 요구사항 30(25-35)% 감소";
+        let mut f = json!({"id": "x", "value": {"max": -25.0}});
+        apply_dir(&mut f, line, Dir::Down);
+        assert_eq!(f["value"], json!({"min": -35.0}));
+        // 고유: 기준값이 지금 값(45) → 방향만 바뀐다
+        let line = "받는 물리 피해 45(40-50)% 증가";
+        let mut f = json!({"id": "x", "value": {"min": 45.0}});
+        apply_dir(&mut f, line, Dir::Down);
+        assert_eq!(f["value"], json!({"max": 45.0}));
+        // 값 없음
+        let mut f = json!({"id": "x", "value": {"min": 45.0}});
+        apply_dir(&mut f, line, Dir::Any);
+        assert!(f.get("value").is_none());
+    }
+}

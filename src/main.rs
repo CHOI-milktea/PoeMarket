@@ -1,0 +1,708 @@
+//! POE 한국 서버 시세검색 — 러스트판.
+//!
+//! 1단계: 상주 뼈대. 트레이 아이콘, 중복 실행 방지, 게임 켜짐·꺼짐 감지,
+//! 게임 중에만 거는 마우스 후크, 로그.
+//! 2단계: 보조 버튼 → 커서 아래 아이템 복사 → 파싱.
+//! 3a단계: 게임이 켜지면 시세를 준비하고, 화폐류는 인게임 교환소·poe.ninja 시세를 낸다.
+//! 3b단계: 장비는 거래소를 검색하고 인게임 시세로 다시 정렬한다.
+//! 4단계(지금): 오버레이 화면 — 시세 창, 검색 옵션 창, 매물 목록, 리그 창, 글자 크기.
+//!
+//! 구조: 숨은 창 하나 + 메시지 루프 하나(메인 스레드)가 모든 이벤트를 받는다.
+//!   트레이 클릭 · 셸 훅(게임 켜짐) · 게임 종료 알림 · 마우스 조합 · 안전망 타이머
+//! 이벤트가 없으면 메인 스레드는 GetMessage 안에서 잠들어 있다 — 주기적으로 깨어나는 것은
+//! 10초 안전망 타이머 하나뿐이다. 작업 스레드는 결과를 PostMessage로 보내 메인 스레드를 깨운다
+//! (파이썬판의 '0.05초마다 대기열 확인'이 필요 없다).
+#![windows_subsystem = "windows"]
+
+mod cache;
+mod client;
+mod clip;
+mod config;
+mod defs;
+mod dwtext;
+mod engine;
+mod exchange;
+mod icons;
+mod item;
+mod labels;
+mod optdirs;
+mod mouse;
+mod net;
+mod overlay;
+mod search;
+mod statdesc;
+mod tray;
+mod util;
+mod watcher;
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, PostMessageW, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetMessageW, MessageBoxW, PostQuitMessage, RegisterClassW, RegisterShellHookWindow,
+    RegisterWindowMessageW, SetTimer, TranslateMessage, MB_ICONERROR, MB_ICONINFORMATION, MB_SETFOREGROUND,
+    MB_TOPMOST, MSG, MSGFLT_ALLOW, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
+};
+
+use crate::config::Config;
+use crate::net::NetError;
+use crate::util::{app_dir, log_path, memory_mb, wide, window_title};
+use crate::watcher::Game;
+
+pub const WM_APP_TRAY: u32 = WM_APP + 1; // 트레이 아이콘 클릭
+pub const WM_APP_GAME_EXIT: u32 = WM_APP + 2; // wparam = pid, lparam = Game::code
+pub const WM_APP_SEARCH: u32 = WM_APP + 3; // 보조 버튼 단독
+pub const WM_APP_FONT: u32 = WM_APP + 4; // 보조 버튼 + 휠 (wparam 1 = 위)
+pub const WM_APP_LEAGUE: u32 = WM_APP + 5; // 보조 버튼 + 휠 클릭
+pub const WM_APP_ITEM: u32 = WM_APP + 6; // 작업 스레드가 일을 마쳤다 (ITEMS에 결과)
+pub const WM_APP_UI: u32 = WM_APP + 7; // 오버레이에서 버튼을 눌렀다 (overlay::take_actions)
+
+static MAIN: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(null_mut());
+
+/// 메인 창 (오버레이가 버튼 처리를 맡길 곳)
+pub fn main_window() -> Option<HWND> {
+    let h = MAIN.load(Ordering::Relaxed);
+    (!h.is_null()).then_some(h)
+}
+
+// 파이썬판과 동시에 띄워 비교할 수 있게 이름을 따로 쓴다. 파이썬판을 대체할 때
+// 'PoeMarketTray' / 'PoeMarket.SingleInstance'로 바꾼다 (update.ps1이 창 이름으로 종료 요청).
+const CLASS_NAME: &str = "PoeMarketRsTray";
+const MUTEX_NAME: &str = "PoeMarketRs.SingleInstance";
+const TIMER_SAFETY: usize = 1;
+const SAFETY_MS: u32 = 10_000;
+
+struct MsgIds {
+    shell: u32,
+    taskbar_created: u32,
+}
+static IDS: OnceLock<MsgIds> = OnceLock::new();
+
+/// 작업 스레드 → 메인 스레드. 결과를 넣고 WM_APP_ITEM으로 깨운다.
+enum Lookup {
+    /// 커서 아래 아이템 (읽은 자리의 커서 위치와 함께)
+    Item(Box<item::ParsedItem>, engine::Answer, (i32, i32)),
+    /// 복사는 됐는데 아이템 글이 아니다
+    NotItem,
+    /// 빈 공간이거나 게임이 앞에 없다
+    Nothing,
+    /// 옵션 창 [검색]의 결과 (seq가 지금 것과 다르면 버린다 — 더 새로운 조회가 시작됐다)
+    Searched(u64, Result<search::SearchResult, String>),
+    /// 고른 옵션 중 거래소 옵션과 대조하지 못한 것 — 검색·열기를 하지 않았다
+    Unmatched(u64, Vec<String>),
+    /// 옵션 창 [브라우저에서 열기]에 쓸 주소가 나왔다 → 메인 스레드에서 창을 닫고 연다
+    OpenQueryUrl(u64, String),
+    /// 리그 창에 띄울 목록
+    Leagues(Game, (i32, i32), Option<Vec<(String, String)>>, String),
+    /// 시세 창 [◀ 이전 시간]/[다음 시간 ▶]의 결과 — 떠 있는 시세 창 자리에서 바꾼다 (seq가 지금 것이어야)
+    PriceHour(u64, Box<item::ParsedItem>, engine::Answer),
+}
+static ITEMS: OnceLock<Mutex<Sender<Lookup>>> = OnceLock::new();
+static ENGINE: OnceLock<Arc<engine::Engine>> = OnceLock::new();
+/// 조회가 진행 중인가 — 연타해도 복사를 겹쳐 보내지 않는다
+static BUSY: AtomicBool = AtomicBool::new(false);
+/// 조회 순번 — 결과가 도착했을 때 아직 최신인지 판단한다 (응답 순서는 보장되지 않는다)
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct State {
+    cfg: Config,
+    game: Option<Game>,
+    watched: HashSet<u32>, // 종료를 기다리는 중인 게임 프로세스
+    mouse_ok: bool,        // 시작할 때 후크가 걸렸는가 (안 걸리면 다시 시도하지 않는다)
+    items: Receiver<Lookup>,
+    started: Instant,
+    /// 옵션 창에 떠 있는 아이템 ([검색]을 누르면 이걸로 찾는다)
+    current: Option<Box<item::ParsedItem>>,
+}
+
+thread_local! {
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+}
+
+/// 상태를 잠깐 빌려 쓴다. 안에서 메시지를 돌리는 함수(메뉴·메시지 상자)를 부르면 안 된다 —
+/// 그 사이 wndproc이 다시 불려 이중으로 빌리게 된다.
+fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    STATE.with(|s| s.borrow_mut().as_mut().map(f))
+}
+
+fn message_box(text: &str, flags: u32) {
+    let (t, c) = (wide(text), wide("POE 시세검색"));
+    unsafe { MessageBoxW(null_mut(), t.as_ptr(), c.as_ptr(), flags | MB_TOPMOST | MB_SETFOREGROUND) };
+}
+
+fn single_instance() -> bool {
+    // 시험 전용: 사용자가 켜 둔 것과 별개로 하나 더 띄워 화면을 시험할 때 (평소엔 없는 변수)
+    if std::env::var_os("POEMARKET_TEST_SECOND_INSTANCE").is_some() {
+        return true;
+    }
+    let name = wide(MUTEX_NAME);
+    // 핸들은 일부러 닫지 않는다 — 프로세스가 끝나면 Windows가 풀어 준다
+    let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
+    if !handle.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        message_box(
+            "이미 실행 중입니다.\n작업 표시줄 오른쪽 알림 영역의 아이콘을 확인해 주세요.",
+            MB_ICONINFORMATION,
+        );
+        return false;
+    }
+    true
+}
+
+// ---------------- 게임 켜짐·꺼짐 ----------------
+
+fn report(main: HWND, game_hwnd: HWND, game: Game) {
+    let pid = watcher::pid_of(game_hwnd);
+    with(|s| {
+        // 처음 보는 게임 프로세스 → 설치 폴더 (시세 준비보다 먼저 알려야 첫 준비부터 쓴다)
+        if pid != 0 && !s.watched.contains(&pid) {
+            if let (Some(e), Some(dir)) = (ENGINE.get(), client::game_dir_of_pid(pid)) {
+                let shown = dir.display().to_string();
+                if e.set_game_dir(game, dir) {
+                    log!("게임 폴더: {shown}");
+                }
+            }
+        }
+        if s.game != Some(game) {
+            log!("게임 감지: {} — 시세를 준비합니다", game.label());
+            s.game = Some(game);
+            if let Some(e) = ENGINE.get() {
+                e.set_game(Some(game));
+            }
+        }
+        if pid != 0 && !s.watched.contains(&pid) && watcher::watch_exit(pid, game, main) {
+            s.watched.insert(pid);
+        }
+        if s.mouse_ok && !mouse::start(main) {
+            log!("마우스 후크를 다시 걸지 못했습니다");
+        }
+    });
+}
+
+fn on_game_exit(main: HWND, pid: u32, game: Game) {
+    let quit = with(|s| {
+        s.watched.remove(&pid);
+        if s.game != Some(game) {
+            return false; // 둘 다 켜 둔 경우 안 쓰던 쪽이 꺼진 것
+        }
+        if s.cfg.bool("exit_with_game") {
+            log!("게임이 종료되어 함께 종료합니다");
+            return true;
+        }
+        log!("게임 종료: {} — 쉬는 상태로 (마우스 후크 해제, 시세 데이터 내림)", game.label());
+        s.game = None;
+        if let Some(e) = ENGINE.get() {
+            e.set_game(None);
+        }
+        mouse::stop();
+        false
+    })
+    .unwrap_or(false);
+    if quit {
+        unsafe { DestroyWindow(main) };
+        return;
+    }
+    check(main); // 다른 게임이 남아 있으면 그쪽으로
+}
+
+fn check(main: HWND) {
+    if let Some((h, g)) = watcher::look() {
+        report(main, h, g);
+    }
+}
+
+fn on_shell(main: HWND, wparam: WPARAM, lparam: LPARAM) {
+    // 창 생김(1) / 앞으로 나옴(4, 전체 화면은 0x8004) / 제목 바뀜(6) / 창 바뀜(13)
+    let code = wparam & 0x7FFF;
+    if matches!(code, 1 | 4 | 6 | 13) && lparam != 0 {
+        let hwnd = lparam as HWND;
+        if let Some(g) = watcher::game_of_title(&window_title(hwnd)) {
+            report(main, hwnd, g);
+        }
+    }
+}
+
+// ---------------- 아이템 조회 ----------------
+
+fn send(r: Lookup, target: isize) {
+    if let Some(tx) = ITEMS.get() {
+        let _ = tx.lock().unwrap().send(r);
+    }
+    unsafe { PostMessageW(target as HWND, WM_APP_ITEM, 0, 0) };
+}
+
+fn cursor() -> (i32, i32) {
+    let mut pt = POINT { x: 0, y: 0 };
+    unsafe { GetCursorPos(&mut pt) };
+    (pt.x, pt.y)
+}
+
+/// 보조 버튼을 눌렀다 → 작업 스레드에서 복사·파싱 (메인 스레드는 마우스 후크 때문에 막으면 안 된다)
+fn start_lookup(main: HWND) {
+    let Some(game) = with(|s| s.game).flatten() else { return };
+    if overlay::with(|o| o.modal).unwrap_or(false) {
+        return; // 리그 창이 떠 있는 동안은 조회하지 않는다
+    }
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return; // 이미 조회 중
+    }
+    let target = main as isize;
+    let pos = cursor();
+    overlay::remember_game_cursor(); // 지금 커서는 게임 위 — 결과 창 위에서도 같은 커서로
+    let spawned = std::thread::Builder::new().name("lookup".into()).spawn(move || {
+        let started = Instant::now();
+        let result = match clip::item_under_cursor() {
+            None => Lookup::Nothing,
+            Some(text) => match item::parse(&text, game) {
+                Ok(it) => {
+                    let answer = ENGINE.get().map(|e| e.answer(&it)).unwrap_or(engine::Answer::Preparing);
+                    Lookup::Item(Box::new(it), answer, pos)
+                }
+                Err(_) => Lookup::NotItem,
+            },
+        };
+        log!("  (조회 {} ms)", started.elapsed().as_millis());
+        BUSY.store(false, Ordering::Release);
+        send(result, target);
+    });
+    if spawned.is_err() {
+        BUSY.store(false, Ordering::Release);
+    }
+}
+
+/// 옵션 창 [검색] → 작업 스레드에서 거래소 검색
+fn start_search(main: HWND, selected: std::collections::BTreeSet<String>) {
+    let Some(it) = with(|s| s.current.clone()).flatten() else { return };
+    let seq = SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let target = main as isize;
+    let _ = std::thread::Builder::new().name("search".into()).spawn(move || {
+        let r = match ENGINE.get() {
+            Some(e) => e.trade_search(&it, &selected),
+            None => Err(NetError::Other("준비되지 않았습니다".into())),
+        };
+        let msg = match r {
+            Err(NetError::Unmatched(v)) => Lookup::Unmatched(seq, v),
+            r => Lookup::Searched(seq, r.map_err(|e| e.to_string())),
+        };
+        send(msg, target);
+    });
+}
+
+/// 옵션 창 [브라우저에서 열기] (용병 그룹 둘 이상) → 검색하지 않고 쿼리째 거래소 페이지로
+fn start_open_query(main: HWND, selected: std::collections::BTreeSet<String>) {
+    let Some(it) = with(|s| s.current.clone()).flatten() else { return };
+    let seq = SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let target = main as isize;
+    let _ = std::thread::Builder::new().name("open-query".into()).spawn(move || {
+        let msg = match ENGINE.get().map(|e| e.trade_url(&it, &selected)) {
+            Some(Ok(url)) => Lookup::OpenQueryUrl(seq, url),
+            Some(Err(NetError::Unmatched(v))) => Lookup::Unmatched(seq, v),
+            Some(Err(e)) => Lookup::Searched(seq, Err(e.to_string())),
+            None => return,
+        };
+        send(msg, target);
+    });
+}
+
+/// 시세 창 [◀ 이전 시간]/[다음 시간 ▶] → 작업 스레드에서 그 시간 시세 (시세를 받는 중이면 잠깐 기다릴 수 있다)
+fn start_price_hour(main: HWND, back: usize) {
+    let Some(it) = with(|s| s.current.clone()).flatten() else { return };
+    let seq = SEQ.load(Ordering::Acquire);
+    let target = main as isize;
+    let _ = std::thread::Builder::new().name("price-hour".into()).spawn(move || {
+        let Some(e) = ENGINE.get() else { return };
+        let answer = e.answer_at(&it, back);
+        send(Lookup::PriceHour(seq, it, answer), target);
+    });
+}
+
+/// 보조 버튼 + 휠 클릭 → 리그 창 (목록은 작업 스레드에서 받는다)
+fn start_leagues(main: HWND) {
+    let Some(game) = watcher::foreground_game().map(|(_, g)| g) else { return };
+    let target = main as isize;
+    let pos = cursor();
+    let _ = std::thread::Builder::new().name("leagues".into()).spawn(move || {
+        let Some(e) = ENGINE.get() else { return };
+        let list = e.league_list(game);
+        let current = e.current_league(game).unwrap_or_default();
+        send(Lookup::Leagues(game, pos, list, current), target);
+    });
+}
+
+/// 검색 결과 → 결과 창 (실패면 오류를 옵션 창 자리에)
+fn show_searched(r: Result<search::SearchResult, String>) {
+    match r {
+        Ok(r) => {
+            log!("  검색: {} · 매물 {}개", r.label, r.total);
+            overlay::with(|o| o.show_results(&r));
+        }
+        Err(e) => {
+            log!("  검색 실패: {e}");
+            overlay::with(|o| o.show_error(&e, None));
+        }
+    }
+}
+
+fn show_answer(it: Box<item::ParsedItem>, answer: engine::Answer, pos: (i32, i32)) {
+    let league = ENGINE.get().and_then(|e| e.current_league(it.game)).unwrap_or_default();
+    let label = it.search_label().to_string();
+    let color = overlay::title_color(&it.rarity); // 고유 아이템은 이름을 고유 색으로
+    overlay::with(|o| o.set_title_color(color));
+    match answer {
+        engine::Answer::Price { title, status, criteria, view, .. } => {
+            let game = it.game;
+            overlay::with(|o| o.show_price(pos, game, &title, &league, status, &criteria, &view));
+            with(|s| s.current = Some(it)); // [◀ 이전 시간]이 이 아이템으로 다시 찾는다
+        }
+        engine::Answer::Notice { title, message } => {
+            overlay::with(|o| o.show_notice(pos, &title, &league, &message));
+        }
+        engine::Answer::Receiving { have, total } => {
+            let msg = format!("시세 받는 중 ({have}/{total}시간) — 잠시 후 다시 눌러 주세요");
+            overlay::with(|o| o.show_loading(pos, &label, &msg));
+        }
+        engine::Answer::Preparing => {
+            overlay::with(|o| o.show_loading(pos, &label, "시세 데이터 준비 중 — 잠시 후 다시 눌러 주세요"));
+        }
+        engine::Answer::TradeSearch => {
+            let Some((defs, ..)) = ENGINE.get().and_then(|e| e.search_defs(it.game)) else {
+                overlay::with(|o| o.show_loading(pos, &label, "검색 정의 데이터 준비 중 — 잠시 후 다시 눌러 주세요"));
+                return;
+            };
+            let d = &*defs;
+            let scope = search::scope_options(d, &it);
+            let mut opts = search::available_options(&it);
+            if !scope.is_empty() {
+                opts.retain(|o| o.0 != "base"); // 범위 줄에 '베이스'가 들어간다
+            }
+            opts.extend(search::defence_options(&it)); // 방어구: 방어도·회피·에너지 보호막 (20퀄 기준)
+            let title = search::options_title(d, &it);
+            let info = search::dps_lines(&it);
+            let radio = search::dps_options(&it);
+            let mods = search::mod_options(d, &it);
+            let conds = search::mod_conditions(d, &it);
+            let unknown: Vec<&str> = mods.iter().filter(|m| m.3 == "unknown").map(|m| m.1.as_str()).collect();
+            if !unknown.is_empty() {
+                log!("  분류 못 한 옵션 줄 (검색 안 함): {unknown:?}");
+            }
+            let merc = search::merc_group_keys(&it);
+            overlay::with(|o| o.show_options(pos, &title, &info, &scope, &opts, &radio, &mods, &merc, &conds));
+            with(|s| s.current = Some(it));
+        }
+    }
+}
+
+fn on_items() {
+    let got: Vec<Lookup> = with(|s| s.items.try_iter().collect()).unwrap_or_default();
+    for r in got {
+        match r {
+            Lookup::Item(it, answer, pos) => {
+                log!("아이템: {}", item::summary(&it));
+                SEQ.fetch_add(1, Ordering::AcqRel); // 새 조회 — 진행 중이던 검색 결과는 버린다
+                show_answer(it, answer, pos);
+            }
+            Lookup::NotItem => log!("아이템 글이 아닙니다"),
+            Lookup::Nothing => {}
+            Lookup::Searched(seq, r) => {
+                if seq != SEQ.load(Ordering::Acquire) {
+                    continue; // 더 새로운 조회가 시작됐다
+                }
+                show_searched(r);
+            }
+            Lookup::Unmatched(seq, v) => {
+                if seq != SEQ.load(Ordering::Acquire) {
+                    continue;
+                }
+                log!("  검색 안 함 — 거래소 옵션과 대조하지 못함: {}", v.join(" / "));
+                let pos = cursor();
+                overlay::with(|o| o.show_unmatched(&v, pos));
+            }
+            Lookup::OpenQueryUrl(seq, url) => {
+                if seq != SEQ.load(Ordering::Acquire) {
+                    continue;
+                }
+                // 기존 [브라우저에서 열기]와 같은 순서·같은 스레드: 창을 닫고 메인 스레드에서 연다.
+                // 작업 스레드에서 열면 '앞으로 나와도 된다' 허락(AllowSetForegroundWindow)이 안 통해 브라우저가 뒤에 깔린다.
+                overlay::with(|o| o.hide());
+                log!("브라우저로 열기 (쿼리째, {}자): {url}", url.len());
+                tray::open_str(&url);
+            }
+            Lookup::PriceHour(seq, it, answer) => {
+                if seq != SEQ.load(Ordering::Acquire) {
+                    continue; // 그사이 다른 아이템을 조회했다
+                }
+                if let engine::Answer::Price { title, status, criteria, view, .. } = answer {
+                    log!("  시세 시간 이동: {}번째 이전 거래 시간", view.nav.map_or(0, |n| n.0));
+                    let league = ENGINE.get().and_then(|e| e.current_league(it.game)).unwrap_or_default();
+                    overlay::with(|o| o.reshow_price(it.game, &title, &league, status, &criteria, &view));
+                }
+            }
+            Lookup::Leagues(game, pos, list, current) => match list {
+                Some(l) if !l.is_empty() => {
+                    overlay::with(|o| o.show_leagues(pos, game.label(), &l, &current));
+                }
+                _ => {
+                    overlay::with(|o| o.show_error("리그 목록을 받지 못했습니다", Some(pos)));
+                }
+            },
+        }
+    }
+}
+
+/// 오버레이에서 누른 버튼
+fn on_ui(main: HWND) {
+    let actions = overlay::with(|o| o.take_actions()).unwrap_or_default();
+    for a in actions {
+        match a {
+            overlay::Action::Search(sel) => start_search(main, sel),
+            overlay::Action::PriceHour(back) => start_price_hour(main, back),
+            overlay::Action::OpenQuery(sel) => start_open_query(main, sel),
+            overlay::Action::RememberDir(key, d) => {
+                optdirs::set_user(&key, d);
+                log!("옵션 방향 기억: {key} → {}", d.code());
+            }
+            overlay::Action::OpenUrl(url) => {
+                log!("브라우저로 열기: {url}");
+                tray::open_str(&url);
+            }
+            overlay::Action::PickLeague(league) => {
+                let Some(game) = watcher::foreground_game().map(|(_, g)| g).or_else(|| with(|s| s.game).flatten()) else {
+                    continue;
+                };
+                let now = ENGINE.get().and_then(|e| e.current_league(game)).unwrap_or_default();
+                if league.is_empty() || league == now {
+                    continue;
+                }
+                log!("리그 변경: {league} — 시세를 다시 받는 중");
+                if let Some(e) = ENGINE.get() {
+                    e.set_league(game, &league);
+                }
+                let key = if game == Game::Poe1 { "league_poe1" } else { "league_poe2" };
+                with(|s| s.cfg.set(key, serde_json::json!(league)));
+            }
+        }
+    }
+}
+
+/// 보조 버튼 + 휠 → 글자 크기. 떠 있는 창은 그 자리에서 다시 그리고 배율은 설정에 남긴다.
+fn on_font(up: bool) {
+    let step = if up { overlay::SCALE_STEP } else { -overlay::SCALE_STEP };
+    if let Some(scale) = overlay::with(|o| o.bump_font(step)) {
+        with(|s| s.cfg.set("font_scale", serde_json::json!(scale)));
+    }
+}
+
+// ---------------- 트레이 ----------------
+
+fn status_line() -> String {
+    with(|s| {
+        let game = s.game.map(|g| g.label()).unwrap_or("게임 없음 (쉬는 중)");
+        let hook = if mouse::is_on() { "마우스 후크 켜짐" } else { "마우스 후크 꺼짐" };
+        format!("{} · {game} · {hook}", tray::TIP)
+    })
+    .unwrap_or_default()
+}
+
+fn show_status() {
+    let (ws, commit) = memory_mb();
+    let mins = with(|s| s.started.elapsed().as_secs() / 60).unwrap_or(0);
+    let text = format!(
+        "{}\n\n작업 집합(작업 관리자 '메모리'): {ws:.1} MB\n커밋(실제로 확보한 양): {commit:.1} MB\n가동 시간: {mins}분",
+        status_line()
+    );
+    message_box(&text, MB_ICONINFORMATION);
+}
+
+fn on_tray(main: HWND, lparam: LPARAM) {
+    match (lparam as u32) & 0xFFFF {
+        WM_LBUTTONDBLCLK => tray::open(&log_path()),
+        WM_RBUTTONUP | WM_LBUTTONUP => {
+            let status = status_line(); // 메뉴를 띄우기 전에 빌림을 끝낸다
+            match tray::menu(main, &status) {
+                tray::ID_STATUS => show_status(),
+                tray::ID_LOG => tray::open(&log_path()),
+                tray::ID_CONFIG => tray::open(&app_dir().join("config.json")),
+                tray::ID_FOLDER => tray::open(app_dir()),
+                tray::ID_QUIT => {
+                    log!("알림 영역 메뉴에서 종료합니다");
+                    unsafe { DestroyWindow(main) };
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------- 창 프로시저 ----------------
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let ids = IDS.get();
+    match msg {
+        WM_APP_TRAY => on_tray(hwnd, lparam),
+        WM_APP_GAME_EXIT => {
+            if let Some(g) = Game::from_code(lparam) {
+                on_game_exit(hwnd, wparam as u32, g);
+            }
+        }
+        WM_APP_SEARCH => start_lookup(hwnd),
+        WM_APP_ITEM => on_items(),
+        WM_APP_UI => on_ui(hwnd),
+        WM_APP_FONT => on_font(wparam == 1),
+        WM_APP_LEAGUE => start_leagues(hwnd),
+        WM_TIMER if wparam == TIMER_SAFETY => check(hwnd),
+        WM_CLOSE => {
+            // update.ps1의 종료 요청도 이 길로 온다
+            log!("종료 요청을 받아 종료합니다");
+            DestroyWindow(hwnd);
+        }
+        WM_DESTROY => {
+            tray::remove(hwnd);
+            mouse::stop();
+            PostQuitMessage(0);
+        }
+        m if ids.is_some_and(|i| m == i.shell) => on_shell(hwnd, wparam, lparam),
+        m if ids.is_some_and(|i| m == i.taskbar_created) => {
+            tray::add(hwnd); // 탐색기가 다시 켜지면 아이콘을 다시 단다
+        }
+        _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+    0
+}
+
+fn create_main_window() -> HWND {
+    unsafe {
+        let hinst = GetModuleHandleW(null());
+        let class = wide(CLASS_NAME);
+        let mut wc: WNDCLASSW = std::mem::zeroed();
+        wc.lpfnWndProc = Some(wndproc);
+        wc.hInstance = hinst;
+        wc.lpszClassName = class.as_ptr();
+        RegisterClassW(&wc);
+        // 보이지 않는 일반 창. 메시지 전용 창은 셸 훅·TaskbarCreated 방송을 못 받는다.
+        let title = wide("PoeMarket");
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        )
+    }
+}
+
+fn main() {
+    util::log_init();
+    std::panic::set_hook(Box::new(|info| {
+        let text = format!("{info}");
+        log!("오류: {text}");
+        let _ = std::fs::write(app_dir().join("error.log"), &text);
+        message_box(&format!("{text}\n\n자세한 내용: error.log"), MB_ICONERROR);
+    }));
+    if !single_instance() {
+        return;
+    }
+    let cfg = Config::load();
+    let eng = engine::Engine::new(&cfg, app_dir().clone(), true);
+    eng.start();
+    let _ = ENGINE.set(eng);
+    let button = cfg.str("mouse_button");
+    mouse::set_button(&button);
+
+    let main = create_main_window();
+    if main.is_null() {
+        message_box("창을 만들지 못했습니다.", MB_ICONERROR);
+        return;
+    }
+    MAIN.store(main, Ordering::Relaxed);
+    let scale = cfg.f64("font_scale");
+    if !overlay::Overlay::create(if scale > 0.0 { scale } else { 1.0 }) {
+        log!("  (오버레이 창을 만들지 못했습니다)");
+    }
+    unsafe {
+        let ids = MsgIds {
+            shell: RegisterWindowMessageW(wide("SHELLHOOK").as_ptr()),
+            taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+        };
+        // 관리자 권한으로 돌 때, 일반 권한(탐색기)에서 오는 메시지가 UIPI에 막히지 않게
+        for m in [ids.shell, ids.taskbar_created, WM_APP_TRAY, WM_CLOSE] {
+            ChangeWindowMessageFilterEx(main, m, MSGFLT_ALLOW, null_mut());
+        }
+        let _ = IDS.set(ids);
+    }
+
+    let (tx, rx) = channel();
+    let _ = ITEMS.set(Mutex::new(tx));
+    STATE.with(|s| {
+        *s.borrow_mut() = Some(State {
+            cfg,
+            game: None,
+            watched: HashSet::new(),
+            mouse_ok: false,
+            items: rx,
+            started: Instant::now(),
+            current: None,
+        })
+    });
+
+    let tray_ok = tray::add(main);
+    let shell_ok = unsafe { RegisterShellHookWindow(main) } != 0;
+    unsafe { SetTimer(main, TIMER_SAFETY, SAFETY_MS, None) };
+    // 마우스 후크는 되는지 한 번 걸어 본다 (실패하면 시작 알림으로 알린다)
+    let mouse_ok = mouse::start(main);
+    with(|s| s.mouse_ok = mouse_ok);
+    check(main); // 이미 게임이 켜져 있으면 바로
+    if with(|s| s.game.is_none()).unwrap_or(true) {
+        mouse::stop(); // 게임이 없으면 바로 푼다 — 켜지면 다시 건다
+    }
+
+    let label = mouse::button_label(&button);
+    log!("POE 시세검색 (러스트판) 실행 중");
+    log!("  {label}: 커서 아래 아이템 조회");
+    log!("     화폐·조각류: 시세 즉시 표시  |  그 외: 검색 옵션 선택 후 [검색]");
+    log!("  {label} + 휠: 글자 크기 / + 휠 클릭: 리그 변경");
+    log!("  종료: 알림 영역 아이콘 → 오른쪽 클릭 → 종료");
+    if !tray_ok {
+        log!("  (알림 영역 아이콘을 만들지 못했습니다)");
+    }
+    if !shell_ok {
+        log!("  (셸 훅을 걸지 못해 10초 안전망으로만 게임을 찾습니다)");
+    }
+    let (ws, commit) = memory_mb();
+    log!("메모리: 작업 집합 {ws:.1} MB / 커밋 {commit:.1} MB");
+
+    if with(|s| s.cfg.bool("startup_notification")).unwrap_or(true) {
+        let body = if mouse_ok {
+            format!("{label}으로 커서 아래 아이템을 조회합니다")
+        } else {
+            "마우스 후크 실패 — 로그를 확인해 주세요".to_string()
+        };
+        tray::notify(main, "POE 시세검색 실행 중", &body);
+    }
+
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    log!("종료합니다.");
+}
