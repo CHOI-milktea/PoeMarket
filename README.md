@@ -1,5 +1,10 @@
 # PoeMarket
 
+### [⬇ 최신 버전 내려받기 (PoeMarket.exe)](https://github.com/CHOI-milktea/PoeMarket/releases/latest/download/PoeMarket.exe)
+
+받은 파일을 전용 폴더에 넣고 실행하면 됩니다 (옆에 설정·캐시 파일이 생깁니다 — [설치와 실행](#설치와-실행)).
+바뀐 점과 이전 버전은 [릴리스 목록](https://github.com/CHOI-milktea/PoeMarket/releases)에 있습니다.
+
 > **이 프로젝트는 Grinding Gear Games와 무관하며, Grinding Gear Games의 승인이나 보증을 받지 않았습니다.**
 > Path of Exile과 관련 이름·그림의 권리는 Grinding Gear Games에 있습니다. 이 저장소에는 화면 사진 말고는
 > 게임 데이터(그림·이름 등)가 들어 있지 않으며, 프로그램이 실행될 때 사용자 PC에 설치된 게임 파일에서 읽기만 합니다.
@@ -31,17 +36,24 @@ Path of Exile 1·2 **한글 클라이언트**용 시세 확인 오버레이입�
   - 값 조건은 줄에 적힌 숫자 기준입니다: ↑ 이 값 이상, ↓ 이 값 이하, – 값 없이 (옵션이 붙어 있기만 하면).
     옵션마다 좋은 쪽이 기본값이고, 바꾸면 기억합니다.
 
-  ![검색 옵션 창 · 검색 결과 · 리그 창](docs/images/search.png)
+  ![검색 옵션 창(옵션 체크) · 검색 결과](docs/images/search.png)
 
   <sub>사진의 매물 목록은 화면 시험용 예시 데이터입니다.</sub>
 
-- **리그 바꾸기**, **글자 크기** (0.7~2배)
+- **리그 바꾸기** — 고른 리그의 시세를 다시 받습니다.
+
+  ![리그 창](docs/images/league.png)
+
+- **글자 크기** (0.7~2배)
 - 한글 이름·옵션 문구·품목 그림은 게임 클라이언트 파일에서 읽어 씁니다 (게임 패치 때만 다시 읽음).
 
 ## 설치와 실행
 
-1. [Releases](../../releases)에서 `PoeMarket.exe`를 받아 원하는 폴더에 둡니다.
-   설정·시세 데이터·그림이 그 폴더에 생깁니다.
+1. [최신 `PoeMarket.exe`](https://github.com/CHOI-milktea/PoeMarket/releases/latest/download/PoeMarket.exe)를 받아
+   **전용 폴더를 하나 만들어** 넣습니다 (예: `문서\PoeMarket`). 실행하면 exe 옆에 설정(`config.json`)·
+   시세 캐시(`*.json`)·품목 그림(`icons` 폴더)·로그가 생기므로, 바탕 화면이나 다운로드 폴더에 그냥 두면 지저분해집니다.
+   - 바탕 화면에서 켜고 싶으면 exe를 오른쪽 클릭 → (Windows 11은 **더 많은 옵션 표시**) →
+     **보내기** → **바탕 화면에 바로 가기 만들기**로 바로 가기를 만들어 쓰세요.
 2. 실행하면 관리자 권한을 요청합니다. 게임이 관리자 권한으로 돌기 때문에, 일반 권한 프로그램은
    게임 창에 Ctrl+C를 보내거나 마우스 버튼을 받을 수 없습니다.
 3. 알림 영역(작업 표시줄 오른쪽)에 아이콘이 생기면 준비된 것입니다. 게임을 켜면 시세 데이터를

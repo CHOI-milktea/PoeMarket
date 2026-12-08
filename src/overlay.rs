@@ -2050,7 +2050,8 @@ mod render_test {
     /// - 그림: ICONS_DIR (없으면 dist/PoeMarket/icons, 읽기만)
     /// - '지금': 게임마다 그 캐시의 마지막 집계 시각 + 1.5시간 (캐시가 지난 것이어도 시세가 나오게)
     /// - 리그: 캐시의 마지막 집계 리그. SCALES=0.7,1.0,2.0 (기본), UI_ITEMS=폴더 (poe1_*.txt / poe2_*.txt 아이템 문구 더하기)
-    /// 파일: ui_{poe1|poe2}_{이름}_{배율}.bmp (장비는 ..._{이름}_result_{배율}.bmp도), 매물은 아래 LISTINGS
+    /// 파일: ui_{poe1|poe2}_{이름}_{배율}.bmp (장비는 옵션을 다 고른 ..._{이름}_checked_{배율}.bmp와
+    /// 검색 결과 ..._{이름}_result_{배율}.bmp도), 매물은 아래 LISTINGS
     #[test]
     #[ignore]
     fn ui_real() {
@@ -2193,10 +2194,20 @@ mod render_test {
                         assert!(Overlay::create(1.0));
                         with(|o| o.bump_font(sc - o.scale));
                         let at = (col_x, 20);
-                        let shot = |name: String| {
+                        let snap = |name: String| {
                             let hwnd = with(|o| o.hwnd).unwrap();
                             screen_shot(hwnd, &Path::new(dir).join(name));
+                        };
+                        let shot = |name: String| {
+                            snap(name);
                             with(|o| o.hide());
+                        };
+                        // 창 안 항목의 가운데 (조건에 맞는 첫 항목)
+                        let center_of = |pick: &dyn Fn(&Kind, &Overlay) -> bool| {
+                            with(|o| {
+                                o.items.iter().find(|x| pick(&x.kind, o)).map(|x| ((x.rect.left + x.rect.right) / 2, (x.rect.top + x.rect.bottom) / 2))
+                            })
+                            .flatten()
                         };
                         for (g, name, text) in items.iter().filter(|x| x.0 == game) {
                             let it = match crate::item::parse(text, *g) {
@@ -2209,24 +2220,24 @@ mod render_test {
                             let answer = eng.answer(&it);
                             crate::show_answer(Box::new(it.clone()), answer, at);
                             // 옵션 창이면 [검색]을 누른 것처럼 (버튼 자리를 클릭 → 창이 내는 동작 그대로)
-                            let search_at = with(|o| {
-                                o.items.iter().find(|x| matches!(x.kind, Kind::Button { action: Some(Action::Search(_) | Action::OpenQuery(_)), .. })).map(|x| {
-                                    ((x.rect.left + x.rect.right) / 2, (x.rect.top + x.rect.bottom) / 2)
-                                })
-                            })
-                            .flatten();
-                            shot(format!("ui_{key}_{name}_{sc}.bmp"));
-                            let Some((bx, by)) = search_at else { continue };
-                            // 사람이 하듯 첫 아이템 옵션을 클릭해 고른 뒤 [검색] (조건 줄·옵션 대조까지 원래 코드로)
-                            let first_mod = with(|o| {
-                                o.items.iter().find(|x| matches!(&x.kind, Kind::Check { key, .. } if key.starts_with("mod:"))).map(|x| {
-                                    ((x.rect.left + x.rect.right) / 2, (x.rect.top + x.rect.bottom) / 2)
-                                })
-                            })
-                            .flatten();
-                            if let Some((mx, my)) = first_mod {
+                            let is_search = |k: &Kind, _: &Overlay| matches!(k, Kind::Button { action: Some(Action::Search(_) | Action::OpenQuery(_)), .. });
+                            if center_of(&is_search).is_none() {
+                                shot(format!("ui_{key}_{name}_{sc}.bmp"));
+                                continue;
+                            }
+                            snap(format!("ui_{key}_{name}_{sc}.bmp")); // 처음 열린 그대로
+                            // 사람이 하듯 아이템 옵션을 하나씩 클릭해 고른다 (체크한 줄에 값 조건 ↑↓가 생긴다).
+                            // 고를 때마다 다시 배치될 수 있어 자리는 매번 새로 찾는다
+                            let unchecked_mod = |k: &Kind, o: &Overlay| {
+                                matches!(k, Kind::Check { key, .. } if key.starts_with("mod:") && !o.checks.get(key).copied().unwrap_or(false))
+                            };
+                            for _ in 0..20 {
+                                let Some((mx, my)) = center_of(&unchecked_mod) else { break };
                                 with(|o| o.click(mx, my));
                             }
+                            shot(format!("ui_{key}_{name}_checked_{sc}.bmp"));
+                            // 그 뒤 [검색] (조건 줄·옵션 대조까지 원래 코드로)
+                            let Some((bx, by)) = center_of(&is_search) else { continue };
                             with(|o| o.click(bx, by));
                             let acts = with(|o| o.take_actions()).unwrap_or_default();
                             let Some(Action::Search(sel)) = acts.into_iter().find(|a| matches!(a, Action::Search(_))) else {
