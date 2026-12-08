@@ -69,6 +69,7 @@ pub const WM_APP_LEAGUE: u32 = WM_APP + 5; // 보조 버튼 + 휠 클릭
 pub const WM_APP_ITEM: u32 = WM_APP + 6; // 작업 스레드가 일을 마쳤다 (ITEMS에 결과)
 pub const WM_APP_UI: u32 = WM_APP + 7; // 오버레이에서 버튼을 눌렀다 (overlay::take_actions)
 pub const WM_APP_UPDATED: u32 = WM_APP + 8; // 새 버전을 설치했다 → 새 exe를 띄우고 종료 (update.rs)
+pub const WM_APP_UPDATE_OFF: u32 = WM_APP + 9; // 켤 때 묻는 업데이트에 '아니요' → 켤 때 확인을 끈다 (update.rs)
 
 static MAIN: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(null_mut());
 
@@ -569,6 +570,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 log!("새 버전으로 다시 시작합니다");
                 DestroyWindow(hwnd);
             }
+        }
+        WM_APP_UPDATE_OFF => {
+            with(|s| s.cfg.set("update_check", serde_json::json!(false)));
+            log!("켤 때 업데이트 확인을 껐습니다 (config.json update_check = false)");
         }
         WM_CLOSE => {
             // 다른 프로그램이 보내는 종료 요청도 이 길로 온다

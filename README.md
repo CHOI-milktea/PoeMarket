@@ -88,7 +88,7 @@ Path of Exile 1·2 **한글 클라이언트**용 시세 확인 오버레이입�
 | `mouse_button` | `"mouse4"` | 조회 버튼. `mouse4` = 뒤로 버튼, `mouse5` = 앞으로 버튼 |
 | `exit_with_game` | `false` | 게임을 끄면 같이 종료 |
 | `startup_notification` | `true` | 켤 때 알림 풍선 |
-| `update_check` | `true` | 켤 때 새 버전 확인 (GitHub 접속). `false`면 알림 영역 메뉴로 누를 때만 |
+| `update_check` | `true` | 켤 때 새 버전 확인 (GitHub 접속). `false`면 알림 영역 메뉴로 누를 때만. 켤 때 묻는 창에서 **아니요**를 누르면 `false`가 됩니다 |
 | `font_scale` | `1.0` | 글자 크기 (휠로 바꾸면 여기 남음) |
 | `result_count` | `10` | 검색 결과에 보여 줄 매물 수 |
 | `search_status` | `"securable"` | 거래소 매물 조건: `securable` 즉시 구입 / `online` 직접 거래 / `available` 둘 다 / `any` 전체 |
@@ -99,7 +99,8 @@ Path of Exile 1·2 **한글 클라이언트**용 시세 확인 오버레이입�
 ## 업데이트
 
 켤 때(그리고 알림 영역 메뉴의 **업데이트 확인**으로) 이 저장소의 최신 릴리스를 확인합니다
-(켤 때 확인은 설정 `update_check`로 끌 수 있습니다). 새 버전이면
+(켤 때 확인은 설정 `update_check`로 끌 수 있고, 켤 때 묻는 창에서 **아니요**를 눌러도 꺼집니다.
+다시 켜려면 `config.json`의 `update_check`를 `true`로). 새 버전이면
 예/아니요로 묻고, 예를 누르면 새 `PoeMarket.exe`를 받아 **서명을 확인한 뒤** 바꾸고 다시 켭니다.
 서명한 뒤로 파일이 바뀌지 않았고 서명자가 배포 인증서일 때만 설치하므로, 저장소 계정을 도둑맞아도
 개인키 없이는 가짜 업데이트를 넣을 수 없습니다. 설정·시세 데이터·그림은 그대로 둡니다.

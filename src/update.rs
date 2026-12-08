@@ -216,12 +216,17 @@ fn run(main: HWND, manual: bool) {
     crate::log!("업데이트: 새 버전 {} (지금 v{cur})", rel.tag);
     let notes = summary(&rel.notes);
     let q = format!(
-        "새 버전 {}이 나왔습니다. (지금 v{cur})\n\n{notes}{}지금 업데이트할까요?\n프로그램이 잠깐 꺼졌다가 다시 켜집니다. 설정과 시세 데이터는 그대로입니다.",
+        "새 버전 {}이 나왔습니다. (지금 v{cur})\n\n{notes}{}지금 업데이트할까요?\n프로그램이 잠깐 꺼졌다가 다시 켜집니다. 설정과 시세 데이터는 그대로입니다.{}",
         rel.tag,
-        if notes.is_empty() { "" } else { "\n" }
+        if notes.is_empty() { "" } else { "\n" },
+        // 켤 때 저절로 물은 것이면: '아니요'는 앞으로 켤 때 묻지 않기
+        if manual { "" } else { "\n\n아니요를 누르면 앞으로 켤 때는 확인하지 않습니다.\n(알림 영역 메뉴의 '업데이트 확인'으로는 언제든 확인할 수 있습니다)" }
     );
     if show(&q, MB_YESNO | MB_ICONQUESTION) != IDYES {
         crate::log!("  업데이트하지 않음");
+        if !manual {
+            unsafe { PostMessageW(main, crate::WM_APP_UPDATE_OFF, 0, 0) };
+        }
         return;
     }
     match install(&http, &rel) {
