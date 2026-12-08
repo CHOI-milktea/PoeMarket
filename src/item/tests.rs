@@ -1,4 +1,4 @@
-//! 파이썬판 test_parser.py의 파서 사례를 그대로 옮겼다 (원문 텍스트·기대값 동일).
+//! 아이템 파서 사례 (실제 게임 복사 원문 → 기대값).
 //! 거래소 쪽 사례(이름↔메타데이터 단어 대조, poe.ninja 문서 읽기)는 3단계에서 옮긴다.
 
 use super::*;
@@ -188,7 +188,7 @@ const VISCERA: &str = "아이템 종류: 살덩이
 마을이나 은신처에 있는 버들가지 제웅으로 가져가서 부착하십시오.
 ";
 
-/// 한 고정 속성 블록에 서로 다른 옵션 두 줄 (파이썬판에서 검색 조건이 빠지던 사례)
+/// 한 고정 속성 블록에 서로 다른 옵션 두 줄 (검색 조건이 빠지기 쉬운 사례)
 const VISCERA_CRAB: &str = "아이템 종류: 살덩이
 왕게의 집게
 --------
@@ -375,8 +375,8 @@ fn helpers() {
     assert_eq!(first_number("1.55"), Some(1.55));
 }
 
-/// 파이썬판과 맞대어 보기: SAMPLES_DIR의 *.txt를 파싱해 같은 폴더 rust.json에 쓴다.
-/// `cargo test --release dump_for_compare -- --ignored` (비교 스크립트가 부른다)
+/// 비교용 출력: SAMPLES_DIR의 *.txt를 파싱해 같은 폴더 rust.json에 쓴다 (고치기 전후를 맞대어 볼 때).
+/// `cargo test --profile fast dump_for_compare -- --ignored`
 #[test]
 #[ignore]
 fn dump_for_compare() {

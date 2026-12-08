@@ -1,4 +1,4 @@
-//! 거래소 정의 데이터 (파이썬판 _get_def / _static_entries / is_equipment 이식).
+//! 거래소 정의 데이터 (static 품목·아이템 목록·옵션 사전, 장비 판정).
 //!
 //! 거래소는 변경 여부를 알려주지 않는다(ETag·Last-Modified 없음) — 확인하려면 어차피 전부
 //! 받아야 하므로 유효기간(24시간) + 리그 변경으로 신선도를 맞춘다.
@@ -184,7 +184,7 @@ pub struct Defs {
     pseudo_flags: Vec<(String, (String, String))>,
 }
 
-/// 옵션 문구 → 스탯 id 사전 (파이썬판 _get_stats).
+/// 옵션 문구 → 스탯 id 사전.
 /// 원문 / 숫자를 #으로 / 부호까지 뗀 형태 / 무기·방어구 전용 '(특정)' 변형을 따로 담는다.
 #[derive(Default)]
 pub struct StatTables {
@@ -365,7 +365,7 @@ impl Defs {
         for cat in cats {
             for e in cat.entries {
                 if e.id.is_empty() || e.text.is_empty() || static_index.contains_key(&e.text) {
-                    continue; // 같은 이름은 앞의 것 (파이썬판 setdefault)
+                    continue; // 같은 이름은 앞의 것
                 }
                 static_index.insert(e.text.clone(), statics.len());
                 let art = e.image.as_deref().and_then(crate::icons::art_of_image);
@@ -461,7 +461,7 @@ impl Defs {
         for t in self.stats.values_mut() {
             t.finish();
         }
-        // 파이썬판은 misc 필터 다음에 pseudo를 덮어쓴다 — 필터를 읽은 뒤에 넣도록 보관
+        // misc 필터 다음에 pseudo를 덮어쓴다 — 필터를 읽은 뒤에 넣도록 보관
         self.pseudo_flags = pseudo_flags;
     }
 

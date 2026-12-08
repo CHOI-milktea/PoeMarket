@@ -1,4 +1,4 @@
-//! HTTPS 통신 (파이썬판 TradeAPI._get/_post/_check, RateLimiter, cx_session 이식).
+//! HTTPS 통신 (Windows 내장 TLS) — 거래소 요청 제한 지키기, 교환소·poe.ninja·GitHub 요청.
 //!
 //! - 거래소(poe.kakaogames.com): 브라우저 같은 헤더 + (있으면) POESESSID 쿠키.
 //!   응답 헤더로 배운 제한을 지켜 보내기 전에 스스로 기다린다 — 429를 맞으면 IP가 몇 분씩 막힌다.
@@ -239,7 +239,7 @@ impl Http {
         req
     }
 
-    /// 파이썬판 _check: 403/429/400을 사람이 읽을 오류로 바꾼다.
+    /// 403/429/400을 사람이 읽을 오류로 바꾼다.
     fn check(resp: Resp) -> Result<Value, NetError> {
         match resp.status {
             403 => Err(NetError::Other("접근 거부(403). config.json에 POESESSID를 넣어보세요".into())),
@@ -291,6 +291,17 @@ impl Http {
             .timeout(Duration::from_secs(timeout))
             .set("User-Agent", &self.cx_ua)
             .set("Accept", "application/json");
+        self.send(req, None)
+    }
+
+    /// 파일 내려받기 (업데이트의 GitHub 릴리스 파일 — 저장 서버로 넘겨주는 주소를 따라간다)
+    pub fn download(&self, url: &str, timeout: u64) -> Result<Resp, NetError> {
+        let req = self
+            .agent
+            .get(url)
+            .timeout(Duration::from_secs(timeout))
+            .set("User-Agent", &self.cx_ua)
+            .set("Accept", "application/octet-stream");
         self.send(req, None)
     }
 }

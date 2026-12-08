@@ -34,7 +34,7 @@ pub fn window_title(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-/// 설정·캐시·로그를 둘 곳 = 실행 파일이 있는 폴더 (파이썬판 paths.APP_DIR와 같다).
+/// 설정·캐시·로그를 둘 곳 = 실행 파일이 있는 폴더.
 pub fn app_dir() -> &'static PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {

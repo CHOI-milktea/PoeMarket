@@ -25,6 +25,7 @@ pub const ID_LOG: usize = 1002;
 pub const ID_CONFIG: usize = 1003;
 pub const ID_FOLDER: usize = 1004;
 pub const ID_QUIT: usize = 1005;
+pub const ID_UPDATE: usize = 1006;
 
 fn icon() -> HICON {
     unsafe {
@@ -74,13 +75,15 @@ pub fn notify(hwnd: HWND, title: &str, text: &str) {
 pub fn menu(hwnd: HWND, status: &str) -> usize {
     unsafe {
         let m = CreatePopupMenu();
-        let items: [(u32, usize, &str); 8] = [
+        let update = format!("업데이트 확인 (지금 v{})", crate::update::current());
+        let items: [(u32, usize, &str); 9] = [
             (MF_STRING | MF_GRAYED, 0, status),
             (MF_SEPARATOR, 0, ""),
             (MF_STRING, ID_STATUS, "상태·메모리 보기"),
             (MF_STRING, ID_LOG, "로그 보기"),
             (MF_STRING, ID_CONFIG, "설정 파일 열기 (config.json)"),
             (MF_STRING, ID_FOLDER, "프로그램 폴더 열기"),
+            (MF_STRING, ID_UPDATE, &update),
             (MF_SEPARATOR, 0, ""),
             (MF_STRING, ID_QUIT, "종료"),
         ];

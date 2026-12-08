@@ -1,10 +1,10 @@
-//! 한국어 클라이언트의 Ctrl+C 아이템 텍스트 파서 (파이썬판 item_parser.py 이식).
+//! 한국어 클라이언트의 Ctrl+C 아이템 텍스트 파서.
 //!
 //! 클립보드 포맷: '--------' 줄로 구분된 섹션들.
 //! 첫 섹션 = 아이템 종류 / 희귀도 / 이름 줄(1~2줄).
 //!
-//! 정규식 라이브러리 없이 문자열 처리로 같은 규칙을 구현했다. 각 함수 주석에 파이썬판의
-//! 정규식을 적어 둔다 — 규칙을 고칠 때 양쪽을 맞추기 위해서다.
+//! 정규식 라이브러리 없이 문자열 처리로 구현했다. 각 함수 주석에 그 규칙을 정규식으로
+//! 적어 둔다 — 무엇을 잡는지 한눈에 보이게.
 
 use std::collections::BTreeSet;
 
@@ -217,7 +217,7 @@ fn ranges(value: &str) -> Vec<(f64, f64)> {
     value.split(',').filter_map(first_range).collect()
 }
 
-/// 옵션 섹션에서 옵션으로 볼 만한 줄만 추림 (파이썬판 _mod_lines)
+/// 옵션 섹션에서 옵션으로 볼 만한 줄만 추림
 fn mod_lines(sec: &[String], l: &Labels) -> Vec<String> {
     let mut out = Vec::new();
     for line in sec {

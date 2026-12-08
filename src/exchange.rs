@@ -1,4 +1,4 @@
-//! 인게임 화폐 교환소 시세 (파이썬판 trade_api.py의 교환소·poe.ninja 부분 이식).
+//! 인게임 화폐 교환소 시세, poe.ninja 시세, 교환소 품목 ↔ 이름 잇기.
 //!
 //! 인게임 데이터는 아이템을 내부 메타데이터 id로만 표기하므로 이름 다리를 놓는다:
 //!   한국어 이름 →(한국 static)→ id →(글로벌 static)→ 영문 이름 →(RePoE)→ 메타데이터 id
@@ -189,7 +189,7 @@ impl Interner {
     }
 }
 
-/// 교환소 마켓 한 개(한 시간치) — 24바이트. 파이썬판은 마켓당 문자열 두 개를 들고 있었다.
+/// 교환소 마켓 한 개(한 시간치) — 24바이트 (메타데이터 id를 번호로 바꿔 문자열을 들고 있지 않는다).
 #[derive(Clone, Copy, Debug)]
 pub struct Market {
     pub a: u32,
@@ -382,10 +382,10 @@ impl Prices {
     }
 
     /// poe.ninja는 거래소 id를 쓰므로 신규 화폐도 값이 있다. 그 값과 일치하는 미상 마켓이
-    /// 뚜렷하게 하나뿐일 때만 채택한다 (파이썬판 learn_meta).
+    /// 뚜렷하게 하나뿐일 때만 채택한다.
     ///
-    /// 파이썬판과 다른 점: 영문 이름과 메타데이터 id가 의미 있는 단어를 하나 이상 공유해야 한다.
-    /// 값만 보면 엉뚱한 물건이 걸린다 — 3.27 Covens에서 파이썬판이 이렇게 이은 8개가 모두
+    /// 단, 영문 이름과 메타데이터 id가 의미 있는 단어를 하나 이상 공유해야 한다.
+    /// 값만 보면 엉뚱한 물건이 걸린다 — 3.27 Covens에서 값만으로 이은 8개가 모두
     /// 틀렸다('Essence of Trickery' → AtlasAllflamePack, 'Soul Core of Finesse' → 점술 카드 등).
     fn learn_by_price(&self, name: &str, known: &HashSet<String>) -> Option<u32> {
         let target = self.ninja.get(&self.defs.static_of(name)?.id)?.p.filter(|p| *p > 0.0)?;
@@ -755,7 +755,7 @@ impl Warm {
         }
         let defs2 = defs.clone();
         let prices = self.build(defs, window.clone());
-        // POE1: 단어로도 못 이은 품목은 poe.ninja 값과 맞는 미상 마켓으로 잇는다 (파이썬판 learn_meta).
+        // POE1: 단어로도 못 이은 품목은 poe.ninja 값과 맞는 미상 마켓으로 잇는다.
         // static 순서대로 누적한다 — 한 번 쓴 id는 다음 품목 후보에서 빠진다.
         if self.game == Game::Poe1 && !self.client && self.learn_by_price_all(&prices, cache, online) {
             let mut p = self.build(defs2, window);
@@ -899,7 +899,7 @@ impl Warm {
         en_by_id
     }
 
-    /// 대응표(RePoE)에 없는 교환소 품목을 영문 이름 단어 대조로 잇는다 (파이썬판 learn_by_name).
+    /// 대응표(RePoE)에 없는 교환소 품목을 영문 이름 단어 대조로 잇는다.
     /// 집계에 있지만 아직 아무 이름에도 안 이어진 id 중에서, 단어가 같은 것이 딱 하나일 때만.
     fn learn_all(&mut self, cache: &Cache, window: &[(i64, Arc<Vec<Market>>)], save: bool) {
         let (Some(meta), Some(defs)) = (self.meta.clone(), self.defs.clone()) else { return };
@@ -1368,7 +1368,7 @@ pub fn ninja_types_from_docs(html: &str) -> Vec<(String, Vec<String>)> {
             rest = inner;
         }
         if types.len() >= 5 {
-            // 표 하나가 통째로 잡혔을 때만 믿는다. 같은 게임이 두 번 나오면 뒤의 것 (파이썬 dict와 같게)
+            // 표 하나가 통째로 잡혔을 때만 믿는다. 같은 게임이 두 번 나오면 뒤의 것
             let g = format!("poe{digit}");
             out.retain(|(x, _)| *x != g);
             out.push((g, types));
@@ -1455,7 +1455,6 @@ mod tests {
 
     #[test]
     fn guess_by_words() {
-        // 파이썬판 test_parser.py의 사례
         let cands = [
             "Metadata/Items/Threads/ThreadRitual",
             "Metadata/Items/Threads/ThreadBreach",
@@ -1472,7 +1471,7 @@ mod tests {
 
     #[test]
     fn ninja_docs() {
-        // 파이썬판 test_parser.py의 사례: '교환 시세' 표만, 창고 시세 표는 섞지 않는다
+        // '교환 시세' 표만, 창고 시세 표는 섞지 않는다
         let code = |t: &str| format!("<td><code class=\"x\">{t}</code></td>");
         let row = |ts: &[&str]| ts.iter().map(|t| code(t)).collect::<String>();
         let html = format!(

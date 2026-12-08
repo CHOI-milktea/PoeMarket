@@ -1,5 +1,4 @@
-//! 시세 엔진: 데이터 준비 스레드 + 조회 응답 (파이썬판 main.py의 warm / fast_result /
-//! search_ingame / search_market 이식).
+//! 시세 엔진: 데이터 준비 스레드 + 조회 응답.
 //!
 //! - 게임이 켜지면 준비 스레드가 그 게임 데이터를 채우고, 집계가 새로 나올 만한 때(정시 3분·33분)
 //!   에만 다시 깨어난다. 게임이 꺼지면 데이터를 내려놓고 잠든다 (디스크 캐시는 남는다).
@@ -330,7 +329,7 @@ impl Engine {
         self.defs.lock().unwrap().get(&game).map(|(d, l)| (d.clone(), l.clone(), None))
     }
 
-    /// 화폐류면 시세를 바로 낸다 (파이썬판 fast_result + 거래 없음 안내).
+    /// 화폐류면 시세를 바로 낸다 (거래가 없으면 안내).
     pub fn answer(&self, item: &ParsedItem) -> Answer {
         self.answer_at(item, 0)
     }
@@ -540,7 +539,7 @@ fn group(x: f64) -> String {
     if neg { format!("-{out}") } else { out }
 }
 
-/// 파이썬판 _fmt: 정수면 쉼표, 1 이상이면 소수 둘째 자리, 1 미만은 유효숫자 3개
+/// 수 표시: 정수면 쉼표, 1 이상이면 소수 둘째 자리, 1 미만은 유효숫자 3개
 pub fn fmt(x: f64) -> String {
     if x == x.trunc() || x >= 1000.0 {
         return group(x.round());
@@ -628,8 +627,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn number_format_matches_python() {
-        // 파이썬 _fmt 결과와 같아야 한다
+    fn number_format() {
         assert_eq!(fmt(3.0), "3");
         assert_eq!(fmt(1234.5), "1,235");
         assert_eq!(fmt(12.345), "12.35");
@@ -640,9 +638,9 @@ mod tests {
         assert_eq!(group(1234567.0), "1,234,567");
     }
 
-    /// 파이썬판과 맞대어 보기: CACHE_DIR의 캐시(파이썬판이 만든 것)만으로 모든 static 품목의
-    /// 시세를 계산해 CACHE_DIR/rust_prices.json에 쓴다. 통신하지 않는다.
-    /// `cargo test --release dump_prices -- --ignored` (비교 스크립트가 부른다)
+    /// 비교용 출력: CACHE_DIR의 캐시만으로 모든 static 품목의 시세를 계산해
+    /// CACHE_DIR/rust_prices.json에 쓴다. 통신하지 않는다 (고치기 전후를 맞대어 볼 때).
+    /// `cargo test --profile fast dump_prices -- --ignored`
     #[test]
     #[ignore]
     fn dump_prices() {

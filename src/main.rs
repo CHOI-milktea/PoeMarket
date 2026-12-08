@@ -11,7 +11,7 @@
 //!   트레이 클릭 · 셸 훅(게임 켜짐) · 게임 종료 알림 · 마우스 조합 · 안전망 타이머
 //! 이벤트가 없으면 메인 스레드는 GetMessage 안에서 잠들어 있다 — 주기적으로 깨어나는 것은
 //! 10초 안전망 타이머 하나뿐이다. 작업 스레드는 결과를 PostMessage로 보내 메인 스레드를 깨운다
-//! (파이썬판의 '0.05초마다 대기열 확인'이 필요 없다).
+//! (대기열을 주기적으로 들여다볼 필요가 없다).
 #![windows_subsystem = "windows"]
 
 mod cache;
@@ -32,6 +32,7 @@ mod overlay;
 mod search;
 mod statdesc;
 mod tray;
+mod update;
 mod util;
 mod watcher;
 
@@ -67,6 +68,7 @@ pub const WM_APP_FONT: u32 = WM_APP + 4; // 보조 버튼 + 휠 (wparam 1 = 위)
 pub const WM_APP_LEAGUE: u32 = WM_APP + 5; // 보조 버튼 + 휠 클릭
 pub const WM_APP_ITEM: u32 = WM_APP + 6; // 작업 스레드가 일을 마쳤다 (ITEMS에 결과)
 pub const WM_APP_UI: u32 = WM_APP + 7; // 오버레이에서 버튼을 눌렀다 (overlay::take_actions)
+pub const WM_APP_UPDATED: u32 = WM_APP + 8; // 새 버전을 설치했다 → 새 exe를 띄우고 종료 (update.rs)
 
 static MAIN: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(null_mut());
 
@@ -76,8 +78,7 @@ pub fn main_window() -> Option<HWND> {
     (!h.is_null()).then_some(h)
 }
 
-// 파이썬판과 동시에 띄워 비교할 수 있게 이름을 따로 쓴다. 파이썬판을 대체할 때
-// 'PoeMarketTray' / 'PoeMarket.SingleInstance'로 바꾼다 (update.ps1이 창 이름으로 종료 요청).
+// 숨은 창 이름과 중복 실행 방지 뮤텍스 이름
 const CLASS_NAME: &str = "PoeMarketRsTray";
 const MUTEX_NAME: &str = "PoeMarketRs.SingleInstance";
 const TIMER_SAFETY: usize = 1;
@@ -533,6 +534,7 @@ fn on_tray(main: HWND, lparam: LPARAM) {
                 tray::ID_LOG => tray::open(&log_path()),
                 tray::ID_CONFIG => tray::open(&app_dir().join("config.json")),
                 tray::ID_FOLDER => tray::open(app_dir()),
+                tray::ID_UPDATE => update::check(main, true),
                 tray::ID_QUIT => {
                     log!("알림 영역 메뉴에서 종료합니다");
                     unsafe { DestroyWindow(main) };
@@ -561,8 +563,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_APP_FONT => on_font(wparam == 1),
         WM_APP_LEAGUE => start_leagues(hwnd),
         WM_TIMER if wparam == TIMER_SAFETY => check(hwnd),
+        WM_APP_UPDATED => {
+            if update::restart() {
+                log!("새 버전으로 다시 시작합니다");
+                DestroyWindow(hwnd);
+            }
+        }
         WM_CLOSE => {
-            // update.ps1의 종료 요청도 이 길로 온다
+            // 다른 프로그램이 보내는 종료 요청도 이 길로 온다
             log!("종료 요청을 받아 종료합니다");
             DestroyWindow(hwnd);
         }
@@ -610,6 +618,8 @@ fn create_main_window() -> HWND {
 
 fn main() {
     util::log_init();
+    // 업데이트로 띄워졌으면 옛 프로세스가 끝나길 기다린다 (중복 실행 방지보다 먼저)
+    let updated = update::after_start();
     std::panic::set_hook(Box::new(|info| {
         let text = format!("{info}");
         log!("오류: {text}");
@@ -695,6 +705,12 @@ fn main() {
             "마우스 후크 실패 — 로그를 확인해 주세요".to_string()
         };
         tray::notify(main, "POE 시세검색 실행 중", &body);
+    }
+    if updated {
+        log!("v{}로 업데이트했습니다", update::current());
+        tray::notify(main, "POE 시세검색 업데이트", &format!("v{}로 업데이트했습니다", update::current()));
+    } else {
+        update::check(main, false); // 새 버전이 있으면 묻는다 (작업 스레드)
     }
 
     unsafe {

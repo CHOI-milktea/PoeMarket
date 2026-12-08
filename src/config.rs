@@ -1,4 +1,4 @@
-//! config.json — 파이썬판과 같은 파일·같은 키를 읽는다 (그대로 옮겨 써도 되게).
+//! config.json — 실행 폴더의 설정 파일. 없는 키는 기본값을 쓴다.
 //! 아직 쓰지 않는 키도 지우지 않는다: 읽은 내용을 통째로 들고 있다가 그대로 저장한다.
 
 use serde_json::{json, Map, Value};
@@ -34,7 +34,7 @@ impl Config {
     pub fn load() -> Config {
         let mut data = defaults();
         if let Ok(text) = std::fs::read_to_string(path()) {
-            // 파이썬판이 BOM 없이 쓰지만, 메모장으로 고치면 BOM이 붙을 수 있다
+            // 프로그램은 BOM 없이 쓰지만, 메모장으로 고치면 BOM이 붙을 수 있다
             let text = text.trim_start_matches('\u{feff}');
             match serde_json::from_str::<Value>(text) {
                 Ok(Value::Object(stored)) => {
@@ -60,7 +60,7 @@ impl Config {
         self.data.get(key).and_then(Value::as_f64).unwrap_or(0.0)
     }
 
-    /// 값을 바꾸고 바로 저장한다 (글자 크기, 리그). 파이썬판처럼 들여쓰기 2칸, 한글 그대로.
+    /// 값을 바꾸고 바로 저장한다 (글자 크기, 리그). 들여쓰기 2칸, 한글 그대로.
     pub fn set(&mut self, key: &str, value: Value) {
         self.data.insert(key.to_string(), value);
         if let Ok(text) = serde_json::to_string_pretty(&Value::Object(self.data.clone())) {

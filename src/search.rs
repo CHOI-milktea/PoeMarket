@@ -1,4 +1,4 @@
-//! 거래소 장비 검색 (파이썬판 trade_api.py의 검색 옵션·쿼리·조회 + main.py do_option_search 이식).
+//! 거래소 장비 검색: 검색 옵션·범위·쿼리 만들기, 매물 조회, 인게임 시세로 다시 정렬.
 //!
 //! 순서: 아이템 → 고를 수 있는 옵션(범위·DPS·옵션 줄) → 고른 것으로 쿼리 → 검색 → 매물 조회
 //! → 인게임 교환소 시세로 다시 정렬. 화면(4단계)이 생기기 전까지는 옵션 창의 기본 선택으로 검색한다.
@@ -813,8 +813,8 @@ pub fn scope_options(defs: &Defs, item: &ParsedItem) -> Vec<Opt> {
     out
 }
 
-/// 소수 첫째 자리로 반올림 — 파이썬 round(x, 1)과 같게: 실제 이진 값 기준, 딱 절반이면 짝수 쪽.
-/// (x*10을 반올림하면 곱하는 순간 오차가 사라져 401.05 → 401.0이 된다. 파이썬은 401.1)
+/// 소수 첫째 자리로 반올림 — 실제 이진 값 기준, 딱 절반이면 짝수 쪽.
+/// (x*10을 반올림하면 곱하는 순간 오차가 사라져 401.05 → 401.0이 된다. 이진 값 기준으로는 401.1)
 fn round1(x: f64) -> f64 {
     format!("{x:.1}").parse().unwrap_or(x)
 }
@@ -1047,7 +1047,7 @@ pub fn mod_options_with(defs: &Defs, item: &ParsedItem, sd: Option<&StatDesc>) -
     out
 }
 
-/// 무기면 DPS 요약 줄 (파이썬판 main.dps_lines). 20퀄 미만이고 타락이 아니면 20퀄 환산값만.
+/// 무기면 DPS 요약 줄. 20퀄 미만이고 타락이 아니면 20퀄 환산값만.
 pub fn dps_lines(item: &ParsedItem) -> Vec<String> {
     let Some(d) = dps_info(item) else { return Vec::new() };
     let q20 = d.q20_dps.is_some();
@@ -1345,7 +1345,7 @@ fn set_filter(filters: &mut Map<String, Value>, group: &str, key: &str, value: V
     g["filters"][key] = value;
 }
 
-/// 고른 옵션으로 검색 쿼리를 만든다 (파이썬판 build_option_query).
+/// 고른 옵션으로 검색 쿼리를 만든다.
 pub fn build_query(defs: &Defs, item: &ParsedItem, selected: &BTreeSet<String>, status: &str, variant: Variant) -> (Value, QueryInfo) {
     let en = (!defs.en_stats.is_empty()).then_some(&defs.en_stats);
     build_query_with(defs, item, selected, status, variant, crate::statdesc::get(item.game).as_deref(), en)
@@ -1735,7 +1735,7 @@ fn currency_ko(c: &str) -> &str {
     }
 }
 
-/// 환산 가격을 짧게. 크면 정수, 작으면 소수 두 자리까지 (파이썬판 _short_num)
+/// 환산 가격을 짧게. 크면 정수, 작으면 소수 두 자리까지
 fn short_num(v: f64) -> String {
     if v >= 100.0 {
         return comma0(v);
@@ -2221,7 +2221,7 @@ pub struct SearchConfig {
     pub price_pool: usize,
 }
 
-/// 고른 옵션으로 검색 → 결과 (파이썬판 do_option_search).
+/// 고른 옵션으로 검색 → 결과.
 /// 고른 옵션으로 쿼리를 만들되, 거래소 옵션과 대조하지 못한 옵션이 있으면 만들지 않는다 —
 /// 그 옵션을 빼고 검색하면 엉뚱한 시세가 나온다. 무엇을 못 찾았는지만 돌려준다.
 /// (로컬/전역 판단이 틀려 못 찾았을 수 있어 다른 변형으로도 대조해 본다)
@@ -2407,9 +2407,9 @@ mod tests {
     }
 }
 
-/// 파이썬판과 맞대어 보기: SAMPLES_DIR의 아이템 글(poe1_*.txt / poe2_*.txt)마다 옵션 목록과
-/// 여러 선택 조합의 쿼리를 만들어 SAMPLES_DIR/rust_queries.json에 쓴다. 정의 데이터는 CACHE_DIR.
-/// `cargo test --release dump_queries -- --ignored`
+/// 비교용 출력: SAMPLES_DIR의 아이템 글(poe1_*.txt / poe2_*.txt)마다 옵션 목록과
+/// 여러 선택 조합의 쿼리를 만들어 SAMPLES_DIR/rust_queries.json에 쓴다 (고치기 전후를 맞대어 볼 때).
+/// 정의 데이터는 CACHE_DIR. `cargo test --profile fast dump_queries -- --ignored`
 #[cfg(test)]
 mod compare {
     use super::*;

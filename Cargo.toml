@@ -2,7 +2,7 @@
 name = "poe_market"
 version = "0.1.0"
 edition = "2021"
-description = "POE 한국 서버 시세검색 오버레이 (파이썬판 poe_maket의 러스트 재작성)"
+description = "Path of Exile 1·2 한글 클라이언트용 시세 확인 오버레이"
 publish = false
 
 [[bin]]
@@ -19,6 +19,10 @@ admin = []
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Ole",
@@ -51,7 +55,7 @@ windows = { version = "0.58", features = [
     "Foundation_Numerics",
 ] }
 serde = { version = "1", features = ["derive"] }
-# preserve_order: config.json을 다시 쓸 때 사용자가 적은 키 순서를 지킨다 (파이썬판 dict와 같게)
+# preserve_order: config.json을 다시 쓸 때 사용자가 적은 키 순서를 지킨다
 serde_json = { version = "1", features = ["raw_value", "preserve_order"] }
 # HTTPS: Windows 내장 TLS(SChannel)를 쓴다 — OpenSSL·rustls/ring(C 컴파일러 필요)을 피한다
 ureq = { version = "2.12", default-features = false, features = ["native-tls", "gzip"] }

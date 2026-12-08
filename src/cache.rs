@@ -1,4 +1,4 @@
-//! 디스크 캐시 — 파이썬판과 같은 파일 이름·같은 형식 (캐시 파일을 그대로 옮겨 쓸 수 있게).
+//! 디스크 캐시 — 실행 폴더의 *_cache.json 파일들.
 //!
 //!   meta_cache.json / ninja_types_cache.json : {키: {"ts": 초, "data": ...}}
 //!   ninja_cache.json                         : {키: {"ts": 초, "lines": {...}}}
