@@ -535,6 +535,7 @@ fn on_tray(main: HWND, lparam: LPARAM) {
                 tray::ID_CONFIG => tray::open(&app_dir().join("config.json")),
                 tray::ID_FOLDER => tray::open(app_dir()),
                 tray::ID_UPDATE => update::check(main, true),
+                tray::ID_LICENSE => tray::open_licenses(),
                 tray::ID_QUIT => {
                     log!("알림 영역 메뉴에서 종료합니다");
                     unsafe { DestroyWindow(main) };

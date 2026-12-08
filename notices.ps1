@@ -1,5 +1,6 @@
 # Writes THIRD-PARTY-NOTICES.txt: the licenses of every crate compiled into PoeMarket.exe.
-# Run it again after changing dependencies (build.bat does this on every release build).
+# Run it again after changing dependencies (build.bat does this before every release build).
+# The exe embeds this file and LICENSE (tray menu: license info), so the exe alone carries them.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File notices.ps1
 param([string]$Out = "")
 

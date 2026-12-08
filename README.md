@@ -70,7 +70,7 @@ Path of Exile 1·2 **한글 클라이언트**용 시세 확인 오버레이입�
 | 뒤로 버튼 누른 채 **휠 클릭** | 리그 바꾸기 |
 | 커서를 창 밖으로 | 창 닫기 |
 | 알림 영역 아이콘 **더블클릭** | 로그 보기 |
-| 알림 영역 아이콘 **오른쪽 클릭** | 메뉴 (상태, 로그, 설정 파일, 프로그램 폴더, 업데이트 확인, 종료) |
+| 알림 영역 아이콘 **오른쪽 클릭** | 메뉴 (상태, 로그, 설정 파일, 프로그램 폴더, 업데이트 확인, 라이선스 정보, 종료) |
 
 ## 설정 (`config.json`)
 
@@ -107,7 +107,7 @@ Path of Exile 1·2 **한글 클라이언트**용 시세 확인 오버레이입�
 | 방법 | 내용 |
 |---|---|
 | `run.bat` | 빠른 빌드(`fast` 프로필, 몇 초) → `dist\PoeMarket`에 복사 → 실행. 시험용 |
-| `build.bat` | 배포 빌드: 백업 → 테스트(실패하면 멈춤) → 관리자 권한 빌드 → `dist\PoeMarket` → 서명 → 라이선스 파일 |
+| `build.bat` | 배포 빌드: 백업 → 테스트(실패하면 멈춤) → 관리자 권한 빌드 → `dist\PoeMarket` → 서명 |
 | `cargo build --profile fast` | 직접 빌드 (관리자 권한 요청 없음 — 바로 실행해 시험) |
 | `cargo build --release --features admin` | 배포판과 같은 빌드 (UAC 요청) |
 | `cargo test --profile fast` | 테스트 |
@@ -123,12 +123,12 @@ Path of Exile 1·2 **한글 클라이언트**용 시세 확인 오버레이입�
 ### 새 버전 내기
 
 1. `Cargo.toml`의 `version`을 올립니다 (예: `0.1.0` → `0.1.1`).
-2. `build.bat` → 서명된 `dist\PoeMarket\PoeMarket.exe`와 `LICENSE.txt`·`THIRD-PARTY-NOTICES.txt`.
-   의존성이 바뀌었으면 `THIRD-PARTY-NOTICES.txt`도 새로 쓰입니다.
+2. `build.bat` → 서명된 `dist\PoeMarket\PoeMarket.exe`.
+   의존성이 바뀌었으면 `THIRD-PARTY-NOTICES.txt`도 새로 쓰이니 함께 커밋합니다.
 3. 소스를 커밋·푸시합니다.
 4. 저장소 → **Releases** → **Draft a new release** → 태그 `v0.1.1`(버전과 같게) → 설명에 바뀐 점
-   (묻는 창에 앞 12줄이 보입니다) → `dist\PoeMarket`의 세 파일을 끌어다 붙임 → **Publish release**.
-   업데이트는 `PoeMarket.exe`만 받으므로 파일 이름을 바꾸지 마세요.
+   (묻는 창에 앞 12줄이 보입니다) → `dist\PoeMarket\PoeMarket.exe`를 끌어다 붙임 → **Publish release**.
+   업데이트와 README의 다운로드 링크가 `PoeMarket.exe`라는 이름으로 찾으므로 파일 이름을 바꾸지 마세요.
 
 서명 인증서를 바꾸면 [src/update.rs](src/update.rs)의 `SIGNER`도 바꿔야 하고, 그 전 버전들은 새 인증서
 빌드를 받지 않습니다 (한 번은 손으로 교체).
@@ -169,3 +169,5 @@ Path of Exile 1·2 **한글 클라이언트**용 시세 확인 오버레이입�
 [MIT](LICENSE). 실행 파일에 함께 들어가는 오픈소스 라이브러리(Rust 크레이트)의 라이선스는
 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)에 모았습니다 (`notices.ps1`이 의존성에서 만들며,
 `build.bat`이 빌드할 때마다 새로 씁니다). 모두 MIT·Apache-2.0·Zlib·Unicode-3.0 같은 허용형 라이선스입니다.
+두 파일은 실행 파일 안에도 들어 있어 알림 영역 메뉴의 **라이선스 정보**로 볼 수 있습니다
+(exe만 배포하거나 업데이트로 exe만 바뀌어도 고지가 함께 갑니다).

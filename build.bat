@@ -66,6 +66,18 @@ if errorlevel 1 (
 )
 echo.
 
+rem ---- License notices ------------------------------------------------------
+rem notices.ps1 rewrites THIRD-PARTY-NOTICES.txt from the current dependencies
+rem (commit it if it changed). The exe embeds it together with LICENSE and
+rem shows both from the tray menu, so the exe alone carries its notices.
+powershell -NoProfile -ExecutionPolicy Bypass -File "notices.ps1"
+if errorlevel 1 (
+    echo Could not write THIRD-PARTY-NOTICES.txt. Nothing was built.
+    pause
+    exit /b 1
+)
+echo.
+
 rem ---- Build ----------------------------------------------------------------
 rem --features admin embeds a manifest requesting elevation (UAC prompt on
 rem launch). The game runs elevated, and a normal process cannot send it keys
@@ -102,19 +114,6 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-
-rem ---- License files --------------------------------------------------------
-rem notices.ps1 rewrites THIRD-PARTY-NOTICES.txt from the current dependencies
-rem (commit it if it changed). Both files ship next to the exe.
-echo.
-powershell -NoProfile -ExecutionPolicy Bypass -File "notices.ps1"
-if errorlevel 1 (
-    echo Could not write THIRD-PARTY-NOTICES.txt.
-    pause
-    exit /b 1
-)
-copy /y "LICENSE" "dist\PoeMarket\LICENSE.txt" >nul
-copy /y "THIRD-PARTY-NOTICES.txt" "dist\PoeMarket\THIRD-PARTY-NOTICES.txt" >nul
 
 echo.
 for %%A in ("dist\PoeMarket\PoeMarket.exe") do echo Done: dist\PoeMarket\PoeMarket.exe (%%~zA bytes)

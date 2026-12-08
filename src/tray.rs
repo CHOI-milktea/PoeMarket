@@ -26,6 +26,7 @@ pub const ID_CONFIG: usize = 1003;
 pub const ID_FOLDER: usize = 1004;
 pub const ID_QUIT: usize = 1005;
 pub const ID_UPDATE: usize = 1006;
+pub const ID_LICENSE: usize = 1007;
 
 fn icon() -> HICON {
     unsafe {
@@ -76,7 +77,7 @@ pub fn menu(hwnd: HWND, status: &str) -> usize {
     unsafe {
         let m = CreatePopupMenu();
         let update = format!("업데이트 확인 (지금 v{})", crate::update::current());
-        let items: [(u32, usize, &str); 9] = [
+        let items: [(u32, usize, &str); 10] = [
             (MF_STRING | MF_GRAYED, 0, status),
             (MF_SEPARATOR, 0, ""),
             (MF_STRING, ID_STATUS, "상태·메모리 보기"),
@@ -84,6 +85,7 @@ pub fn menu(hwnd: HWND, status: &str) -> usize {
             (MF_STRING, ID_CONFIG, "설정 파일 열기 (config.json)"),
             (MF_STRING, ID_FOLDER, "프로그램 폴더 열기"),
             (MF_STRING, ID_UPDATE, &update),
+            (MF_STRING, ID_LICENSE, "라이선스 정보"),
             (MF_SEPARATOR, 0, ""),
             (MF_STRING, ID_QUIT, "종료"),
         ];
@@ -106,6 +108,21 @@ pub fn menu(hwnd: HWND, status: &str) -> usize {
         PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(m);
         cmd.max(0) as usize
+    }
+}
+
+/// 라이선스 고지: 이 프로그램(MIT)과 함께 들어간 오픈소스 라이브러리들.
+/// exe 안에 넣어 두어, 실행 파일만 배포해도 업데이트로 exe만 바뀌어도 고지가 늘 함께 간다.
+const LICENSE: &str = include_str!("../LICENSE");
+const NOTICES: &str = include_str!("../THIRD-PARTY-NOTICES.txt");
+
+/// 라이선스 고지를 임시 폴더에 써서 연다 (프로그램 폴더에 파일을 늘리지 않게).
+pub fn open_licenses() {
+    let path = std::env::temp_dir().join("PoeMarket-licenses.txt");
+    let text = format!("PoeMarket v{}\r\n\r\n{LICENSE}\r\n\r\n{NOTICES}", crate::update::current());
+    match std::fs::write(&path, text) {
+        Ok(()) => open(&path),
+        Err(e) => crate::log!("라이선스 정보를 쓰지 못했습니다: {e}"),
     }
 }
 
