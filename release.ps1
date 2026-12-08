@@ -35,15 +35,19 @@ if (-not $sig.SignerCertificate -or $sig.SignerCertificate.Thumbprint -ne $signe
 }
 
 # ---- The source must be committed and pushed --------------------------------
+# The tag marks the source the exe was built from. Only what is compiled into the exe
+# matters: README, .gitignore and the like may still be uncommitted.
+$buildPaths = @("src", "build.rs", "Cargo.toml", "Cargo.lock", ".cargo", "LICENSE", "THIRD-PARTY-NOTICES.txt")
 Push-Location $root
 try {
-    if (git status --porcelain) { Fail "uncommitted changes - commit and push first" }
+    $dirty = git status --porcelain -- $buildPaths
+    if ($dirty) { Fail "uncommitted changes in files built into the exe - commit and push first:`n$($dirty -join "`n")" }
     git fetch --quiet origin
     if ($LASTEXITCODE -ne 0) { Fail "git fetch failed" }
     $head = (git rev-parse HEAD).Trim()
     if (-not (git branch -r --contains $head)) { Fail "HEAD $head is not pushed - push first" }
     # last commit that changed anything compiled into the exe (README-only commits don't count)
-    $srcTime = [DateTimeOffset]::FromUnixTimeSeconds([long](git log -1 --format=%ct -- src build.rs Cargo.toml Cargo.lock .cargo LICENSE THIRD-PARTY-NOTICES.txt)).LocalDateTime
+    $srcTime = [DateTimeOffset]::FromUnixTimeSeconds([long](git log -1 --format=%ct -- $buildPaths)).LocalDateTime
 } finally { Pop-Location }
 if ((Get-Item $Exe).LastWriteTime -lt $srcTime) { Fail "$Exe is older than the last source commit - run build.bat again" }
 
