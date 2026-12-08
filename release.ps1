@@ -48,8 +48,12 @@ try {
 if ((Get-Item $Exe).LastWriteTime -lt $srcTime) { Fail "$Exe is older than the last source commit - run build.bat again" }
 
 # ---- GitHub login (the one git push uses) ----------------------------------
+# The request goes in from a file through cmd: piping it from PowerShell re-encodes it and
+# git rejects it ("missing protocol field").
 $env:GIT_TERMINAL_PROMPT = "0"
-$cred = "protocol=https`nhost=github.com`n`n" | git credential fill 2>$null
+$reqFile = Join-Path $env:TEMP "poemarket_credential_request.txt"
+[IO.File]::WriteAllBytes($reqFile, [Text.Encoding]::ASCII.GetBytes("protocol=https`nhost=github.com`n`n"))
+try { $cred = cmd /c "git credential fill < `"$reqFile`" 2>nul" } finally { Remove-Item -LiteralPath $reqFile -ErrorAction SilentlyContinue }
 $token = ($cred | Where-Object { $_ -like "password=*" } | Select-Object -First 1)
 if (-not $token) { Fail "no GitHub login stored for git - push once from this machine first" }
 $token = $token.Substring(9)

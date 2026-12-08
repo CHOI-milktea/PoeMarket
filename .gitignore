@@ -5,3 +5,4 @@ config.json
 app.pid
 /dist
 /backup
+release-notes.txt
