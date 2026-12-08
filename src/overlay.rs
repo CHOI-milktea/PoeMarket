@@ -1623,7 +1623,7 @@ impl Overlay {
                         let tr = rect(r.left + bs + px(5.0 * self.margin(), self.dpi), r.top, r.right, r.bottom);
                         text(t, &tr, Font::Sm, *color, 0);
                     }
-                    Kind::Cond { key, nums, nums_now, toggle, arrow_w, .. } => {
+                    Kind::Cond { key, nums, nums_now, arrow_w, .. } => {
                         if !self.checks.get(key).copied().unwrap_or(false) {
                             continue; // 체크하지 않은 줄엔 조건 칸이 없다
                         }
@@ -1636,12 +1636,12 @@ impl Overlay {
                         round_rect(mem, b, px(2.5 * self.margin(), self.dpi) as f32, BOX, Some((BOX_LINE, any)));
                         if !any {
                             let nr = rect(r.left, r.top, b.left - px(3.0 * self.margin(), self.dpi), r.bottom);
-                            // 지금 방향·기준값으로 검색할 때 실제로 거는 수 — 현재 수치 기준이면 금색.
-                            // 두 기준의 수가 같아 바꿀 수 없는 줄은 늘 기본색 (금색이면 눌러질 것처럼 보인다)
+                            // 지금 방향·기준값으로 검색할 때 실제로 거는 수 — 현재 수치로 검색하면 금색
+                            // (고유 아이템, 계층 최소값이 곧 현재 수치인 줄도 — 색은 어떤 수로 검색하는지만 말한다)
                             let now = self.bases.get(key).copied().unwrap_or(false);
                             let ns = if now { nums_now } else { nums };
                             let num = if d == crate::search::Dir::Up { &ns.0 } else { &ns.1 };
-                            text(num, &nr, Font::Sm, if now && *toggle { GOLD } else { CRITERIA }, DT_RIGHT);
+                            text(num, &nr, Font::Sm, if now { GOLD } else { CRITERIA }, DT_RIGHT);
                         }
                         // 화살표 — 글꼴 글자 대신 상자 크기에 맞춘 선 (줄기 + 머리), 값 없음은 가로줄
                         let (l, t, s) = (b.left as f32, b.top as f32, aw as f32);
