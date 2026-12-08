@@ -117,6 +117,8 @@ pub enum Action {
     OpenQuery(BTreeSet<String>),
     /// 조건 칸의 화살표를 바꿨다 → 기억 (기억 키, 거래소 값 기준 방향)
     RememberDir(String, crate::optdirs::TradeDir),
+    /// 조건 칸의 수를 눌러 기준값을 바꿨다 → 기억 (기억 키, 현재 수치인가)
+    RememberBase(String, bool),
     /// 시세 창 [◀ 이전 시간]/[다음 시간 ▶] — 거래가 있던 시간대를 최근부터 센 번호
     PriceHour(usize),
 }
@@ -125,9 +127,10 @@ pub enum Action {
 enum Kind {
     Text { text: String, font: Font, color: COLORREF, wrap: bool },
     Check { key: String, text: String, color: COLORREF },
-    /// 옵션 줄 오른쪽 끝의 조건 칸 (수 + 화살표). 체크한 줄에만 보이고, 수부터 화살표까지 누르면 방향이 바뀐다
-    /// nums: 방향별로 보여 줄 수 (↑, ↓)
-    Cond { key: String, nums: (String, String), arrow_w: i32 },
+    /// 옵션 줄 오른쪽 끝의 조건 칸 (수 + 화살표). 체크한 줄에만 보인다.
+    /// 화살표를 누르면 방향이, 수를 누르면 기준값(같은 계층 최소값 ↔ 현재 수치)이 바뀐다 (toggle일 때만)
+    /// nums: 방향별로 보여 줄 수 (↑, ↓) — 같은 계층 최소값 기준, nums_now: 현재 수치 기준
+    Cond { key: String, nums: (String, String), nums_now: (String, String), toggle: bool, arrow_w: i32 },
     Divider,
     /// wide: 창 오른쪽 끝까지 넓히고 글은 가운데. pad: 버튼 왼쪽 끝 ~ 글 시작
     Button { action: Option<Action>, text: String, wide: bool, pad: i32 },
@@ -202,7 +205,19 @@ pub enum Line {
     Padded(String, Font, COLORREF, i32),
     Check { key: String, text: String, on: bool, color: COLORREF },
     /// 값 조건 칸이 붙은 옵션 줄: (보여 줄 수, 기본 방향)
-    CheckCond { key: String, text: String, on: bool, color: COLORREF, nums: (String, String), dir: crate::search::Dir, mem: (String, f64) },
+    CheckCond {
+        key: String,
+        text: String,
+        on: bool,
+        color: COLORREF,
+        nums: (String, String),
+        dir: crate::search::Dir,
+        mem: (String, f64),
+        /// 현재 수치 기준의 수, 기본 기준값이 현재 수치인가, 수를 눌러 바꿀 수 있는가
+        nums_now: (String, String),
+        now: bool,
+        toggle: bool,
+    },
     /// 가로 한 줄 선택지 (하나만). required면 끌 수 없다
     Radio { entries: Vec<(String, String, bool)>, required: bool },
     /// 세로 선택지 (하나만, 끌 수 없음) — 리그 목록
@@ -231,6 +246,8 @@ pub struct Overlay {
     dirs: HashMap<String, crate::search::Dir>,
     /// 조건 칸 줄의 (기억 키, 줄 부호) — 화살표를 바꾸면 기억에 적는다
     cond_mem: HashMap<String, (String, f64)>,
+    /// 조건 칸 줄의 기준값: true = 현재 수치, false = 같은 계층 최소값
+    bases: HashMap<String, bool>,
     groups: Vec<Group>,
     size: (i32, i32),
     /// 직전에 화면에 놓였던 크기 (유예 영역 계산용 — layout이 size를 바꾸기 전 값)
@@ -508,6 +525,7 @@ impl Overlay {
                 checks: HashMap::new(),
                 dirs: HashMap::new(),
                 cond_mem: HashMap::new(),
+                bases: HashMap::new(),
                 groups: Vec::new(),
                 size: (0, 0),
                 size_prev: (0, 0),
@@ -657,9 +675,10 @@ impl Overlay {
                     max_r = max_r.max(r.right + if st.is_some() { box_gap } else { 0 });
                     band_end(&mut items, &mut y, st, &mut band_i, Some((r, key)));
                 }
-                Line::CheckCond { key, text, on, color, nums, dir, mem } => {
+                Line::CheckCond { key, text, on, color, nums, dir, mem, nums_now, now, toggle } => {
                     self.checks.entry(key.clone()).or_insert(*on);
                     self.dirs.entry(key.clone()).or_insert(*dir);
+                    self.bases.entry(key.clone()).or_insert(*now);
                     self.cond_mem.insert(key.clone(), mem.clone());
                     let st = band_start(bands, &items, &mut y);
                     let (w, h) = self.measure(dc, text, Font::Sm, None);
@@ -668,11 +687,15 @@ impl Overlay {
                     items.push(Item { kind: Kind::Check { key: key.clone(), text: text.clone(), color: *color }, rect: r });
                     // 조건 칸: 수(세 자리 폭 이상, ↑·↓ 수 중 넓은 쪽 — 화살표를 바꿔도 창 너비가 그대로) + 화살표 상자.
                     // 가로 자리는 창 너비가 정해진 뒤 오른쪽 끝으로
-                    let num_w = [nums.0.as_str(), nums.1.as_str(), "000"].iter().map(|n| self.measure(dc, n, Font::Sm, None).0).max().unwrap_or(0);
+                    let num_w = [nums.0.as_str(), nums.1.as_str(), nums_now.0.as_str(), nums_now.1.as_str(), "000"]
+                        .iter()
+                        .map(|n| self.measure(dc, n, Font::Sm, None).0)
+                        .max()
+                        .unwrap_or(0);
                     let arrow_w = (one as f64 * 0.85).round() as i32;
                     let cw = num_w + p(3.0) + arrow_w;
                     items.push(Item {
-                        kind: Kind::Cond { key: key.clone(), nums: nums.clone(), arrow_w },
+                        kind: Kind::Cond { key: key.clone(), nums: nums.clone(), nums_now: nums_now.clone(), toggle: *toggle, arrow_w },
                         rect: rect(0, r.top, cw, r.top + one + p(2.0)),
                     });
                     y = r.bottom;
@@ -1053,6 +1076,7 @@ impl Overlay {
         self.checks.clear();
         self.dirs.clear();
         self.cond_mem.clear();
+        self.bases.clear();
         self.merc_groups.clear();
         self.place(keep_pos && self.visible);
     }
@@ -1336,6 +1360,9 @@ impl Overlay {
                     nums: cd.nums.clone(),
                     dir: cd.dir,
                     mem: cd.mem.clone(),
+                    nums_now: cd.nums_now.clone(),
+                    now: cd.now,
+                    toggle: cd.toggle,
                 }),
                 None => c.push(Line::Check { key: k.clone(), text: t.clone(), on: *on, color }),
             }
@@ -1368,23 +1395,42 @@ impl Overlay {
 
     // ---------------- 입력 ----------------
 
-    /// 고른 옵션 키 + 그 줄들의 방향 ('dir:키=up' — search::build_query가 읽는다)
+    /// 고른 옵션 키 + 그 줄들의 방향·기준값 ('dir:키=up', 'base:키=now' — search::build_query가 읽는다)
     fn chosen(&self) -> BTreeSet<String> {
         let mut out: BTreeSet<String> = self.checks.iter().filter(|(_, v)| **v).map(|(k, _)| k.clone()).collect();
-        for (k, d) in &self.dirs {
-            if self.checks.get(k).copied().unwrap_or(false) {
-                out.insert(crate::search::dir_key(k, *d));
-            }
+        let on = |k: &String| self.checks.get(k).copied().unwrap_or(false);
+        for (k, d) in self.dirs.iter().filter(|(k, _)| on(k)) {
+            out.insert(crate::search::dir_key(k, *d));
+        }
+        for (k, n) in self.bases.iter().filter(|(k, _)| on(k)) {
+            out.insert(crate::search::base_key(k, *n));
         }
         out
     }
 
     fn click(&mut self, x: i32, y: i32) {
-        // 조건 칸 (체크한 줄에만 보인다) — 수부터 화살표까지 누르면 ↑ → ↓ → –
-        if let Some(key) = self.items.iter().find_map(|it| match &it.kind {
-            Kind::Cond { key, .. } if contains(&it.rect, x, y) && self.checks.get(key).copied().unwrap_or(false) => Some(key.clone()),
+        // 조건 칸 (체크한 줄에만 보인다) — 화살표 쪽을 누르면 ↑ → ↓ → –, 수 쪽을 누르면 기준값
+        if let Some((key, on_num, toggle)) = self.items.iter().find_map(|it| match &it.kind {
+            Kind::Cond { key, toggle, arrow_w, .. } if contains(&it.rect, x, y) && self.checks.get(key).copied().unwrap_or(false) => {
+                // 화살표 상자 왼쪽의 틈까지는 화살표 쪽으로 (수와 화살표 사이를 눌러도 방향이 바뀌게)
+                Some((key.clone(), x < it.rect.right - arrow_w - px(3.0 * self.margin(), self.dpi), *toggle))
+            }
             _ => None,
         }) {
+            if on_num {
+                // 수: 같은 계층 최소값 ↔ 현재 수치. 둘이 같은 줄이나 값 조건이 없는(–) 줄은 눌러도 그대로
+                let any = self.dirs.get(&key) == Some(&crate::search::Dir::Any);
+                if toggle && !any {
+                    if let Some(n) = self.bases.get_mut(&key) {
+                        *n = !*n;
+                        if let Some((mk, _)) = self.cond_mem.get(&key) {
+                            self.pending.push(Action::RememberBase(mk.clone(), *n));
+                        }
+                        unsafe { InvalidateRect(self.hwnd, null(), 0) };
+                    }
+                }
+                return;
+            }
             if let Some(d) = self.dirs.get_mut(&key) {
                 *d = d.next();
                 // 바꾼 방향은 기억 (거래소 값 기준으로 — 같은 옵션이 '증가'·'감소' 어느 줄로 나와도 맞게)
@@ -1454,7 +1500,7 @@ impl Overlay {
                         let chosen = self.chosen();
                         Action::OpenQuery(chosen)
                     }
-                    a @ Action::RememberDir(..) => a, // 버튼에 달리지 않는다 (조건 칸에서만)
+                    a @ (Action::RememberDir(..) | Action::RememberBase(..)) => a, // 버튼에 달리지 않는다 (조건 칸에서만)
                     a @ Action::PriceHour(_) => a, // 메인이 그 시간 시세를 내서 이 자리에 다시 띄운다
                 };
                 self.pending.push(action);
@@ -1577,7 +1623,7 @@ impl Overlay {
                         let tr = rect(r.left + bs + px(5.0 * self.margin(), self.dpi), r.top, r.right, r.bottom);
                         text(t, &tr, Font::Sm, *color, 0);
                     }
-                    Kind::Cond { key, nums, arrow_w } => {
+                    Kind::Cond { key, nums, nums_now, toggle, arrow_w, .. } => {
                         if !self.checks.get(key).copied().unwrap_or(false) {
                             continue; // 체크하지 않은 줄엔 조건 칸이 없다
                         }
@@ -1590,9 +1636,12 @@ impl Overlay {
                         round_rect(mem, b, px(2.5 * self.margin(), self.dpi) as f32, BOX, Some((BOX_LINE, any)));
                         if !any {
                             let nr = rect(r.left, r.top, b.left - px(3.0 * self.margin(), self.dpi), r.bottom);
-                            // 지금 방향으로 검색할 때 실제로 거는 수
-                            let num = if d == crate::search::Dir::Up { &nums.0 } else { &nums.1 };
-                            text(num, &nr, Font::Sm, CRITERIA, DT_RIGHT);
+                            // 지금 방향·기준값으로 검색할 때 실제로 거는 수 — 현재 수치 기준이면 금색.
+                            // 두 기준의 수가 같아 바꿀 수 없는 줄은 늘 기본색 (금색이면 눌러질 것처럼 보인다)
+                            let now = self.bases.get(key).copied().unwrap_or(false);
+                            let ns = if now { nums_now } else { nums };
+                            let num = if d == crate::search::Dir::Up { &ns.0 } else { &ns.1 };
+                            text(num, &nr, Font::Sm, if now && *toggle { GOLD } else { CRITERIA }, DT_RIGHT);
                         }
                         // 화살표 — 글꼴 글자 대신 상자 크기에 맞춘 선 (줄기 + 머리), 값 없음은 가로줄
                         let (l, t, s) = (b.left as f32, b.top as f32, aw as f32);
@@ -2235,7 +2284,25 @@ mod render_test {
                                 let Some((mx, my)) = center_of(&unchecked_mod) else { break };
                                 with(|o| o.click(mx, my));
                             }
-                            shot(format!("ui_{key}_{name}_checked_{sc}.bmp"));
+                            // 기준값을 바꿀 수 있는 줄은 수를 눌러 반대로 (같은 계층 ↔ 현재 수치, 색이 바뀐다).
+                            // 동작(RememberBase)은 시험이라 main으로 안 가니 기억 파일은 그대로
+                            let toggles: Vec<(i32, i32)> = with(|o| {
+                                o.items
+                                    .iter()
+                                    .filter(|x| matches!(&x.kind, Kind::Cond { toggle: true, .. }))
+                                    .map(|x| (x.rect.left + 1, (x.rect.top + x.rect.bottom) / 2))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                            if toggles.is_empty() {
+                                shot(format!("ui_{key}_{name}_checked_{sc}.bmp"));
+                            } else {
+                                snap(format!("ui_{key}_{name}_checked_{sc}.bmp"));
+                                for (cx, cy) in toggles {
+                                    with(|o| o.click(cx, cy));
+                                }
+                                shot(format!("ui_{key}_{name}_base_{sc}.bmp"));
+                            }
                             // 그 뒤 [검색] (조건 줄·옵션 대조까지 원래 코드로)
                             let Some((bx, by)) = center_of(&is_search) else { continue };
                             with(|o| o.click(bx, by));
@@ -2355,7 +2422,7 @@ mod render_test {
             ("fmod:0".into(), "최대 생명력 +45 (분열)".into(), true, "fractured"),
             ("flag:misc:corrupted".into(), "타락".into(), true, "flag"),
         ];
-        let cond = |n: &str, d: Dir, s: f64, k: &str| (k.to_string(), Cond { nums: (n.to_string(), n.to_string()), dir: d, mem: (format!("t|{k}"), s) });
+        let cond = |n: &str, d: Dir, s: f64, k: &str| (k.to_string(), Cond { nums: (n.to_string(), n.to_string()), dir: d, mem: (format!("t|{k}"), s), nums_now: (n.to_string(), n.to_string()), now: false, toggle: false });
         let conds: HashMap<String, Cond> = [
             cond("150", Dir::Up, 1.0, "mod:0"),
             cond("65", Dir::Up, 1.0, "mod:1"),
@@ -2511,7 +2578,14 @@ mod render_test {
                 ("mod:5", "13", Dir::Up, 1.0),
             ]
             .iter()
-            .map(|(k, n, d, s)| (k.to_string(), crate::search::Cond { nums: (n.to_string(), n.to_string()), dir: *d, mem: (format!("test|{k}"), *s) }))
+            .map(|(k, n, d, s)| (k.to_string(), crate::search::Cond {
+                    nums: (n.to_string(), n.to_string()),
+                    dir: *d,
+                    mem: (format!("test|{k}"), *s),
+                    nums_now: (n.to_string(), n.to_string()),
+                    now: *k == "mod:4",
+                    toggle: *k == "mod:4",
+                }))
             .collect();
             o.set_title_color(title_color("고유")); // 깊은 심연은 고유 투구
             o.show_options((100, 100), "깊은 심연", &[], &[], &[], &[], &mods, &[], &conds);
@@ -2519,15 +2593,19 @@ mod render_test {
             let shot = |o: &Overlay, name: &str| save_bmp(o, &std::path::Path::new(&dir).join(name));
             shot(o, "cond_default.bmp");
             // 조건 칸 가운데를 누른다 (실제 클릭 처리 그대로)
-            let center = |o: &Overlay, key: &str| {
+            // 조건 칸의 화살표 자리 (방향) / 수 자리 (기준값)
+            let spot = |o: &Overlay, key: &str, num: bool| {
                 o.items
                     .iter()
                     .find_map(|it| match &it.kind {
-                        Kind::Cond { key: k, .. } if k == key => Some(((it.rect.left + it.rect.right) / 2, (it.rect.top + it.rect.bottom) / 2)),
+                        Kind::Cond { key: k, .. } if k == key => {
+                            Some((if num { it.rect.left + 1 } else { it.rect.right - 2 }, (it.rect.top + it.rect.bottom) / 2))
+                        }
                         _ => None,
                     })
                     .unwrap()
             };
+            let center = |o: &Overlay, key: &str| spot(o, key, false);
             let (x, y) = center(o, "mod:1");
             o.click(x, y);
             assert_eq!(o.dirs["mod:1"], Dir::Down);
@@ -2548,9 +2626,22 @@ mod render_test {
             let (x5, y5) = center(o, "mod:5");
             o.click(x5, y5);
             assert_eq!(o.dirs["mod:5"], Dir::Up);
-            // 고른 것: 옵션 키 + 방향
+            // 수 자리: 두 기준의 수가 다른 줄(mod:4)만 현재 수치 ↔ 같은 계층이 바뀌고 기억하러 넘긴다
+            let (nx, ny) = spot(o, "mod:4", true);
+            assert!(o.bases["mod:4"]);
+            o.take_actions(); // 위에서 바꾼 방향들
+            o.click(nx, ny);
+            assert!(!o.bases["mod:4"] && o.dirs["mod:4"] == Dir::Down);
+            assert!(matches!(o.take_actions().as_slice(), [Action::RememberBase(k, false)] if k == "test|mod:4"));
+            shot(o, "cond_base.bmp");
+            // 수가 같은 줄(mod:3)은 눌러도 그대로, 방향도 그대로
+            let (d3, (mx, my)) = (o.dirs["mod:3"], spot(o, "mod:3", true));
+            o.click(mx, my);
+            assert!(o.dirs["mod:3"] == d3 && o.take_actions().is_empty());
+            // 고른 것: 옵션 키 + 방향 + 기준값
             let chosen = o.chosen();
             assert!(chosen.contains("dir:mod:1=any") && chosen.contains("dir:mod:4=down") && !chosen.iter().any(|k| k.starts_with("dir:mod:5")));
+            assert!(chosen.contains("base:mod:4=tier") && !chosen.contains("base:mod:3=now"));
             o.scale = 1.3;
             o.build_fonts();
             o.layout();

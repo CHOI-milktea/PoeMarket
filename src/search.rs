@@ -1184,10 +1184,11 @@ fn tier_ranges(text: &str) -> Vec<(f64, f64)> {
     out
 }
 
-/// '+123(115-129)'처럼 현재값 뒤에 붙는 계층 범위의 최소값들
-/// (`-?\d+(?:\.\d+)?\s*\(\s*(-?\d+(?:\.\d+)?)\s*[-–~]`)
-fn tier_mins(text: &str) -> Vec<f64> {
+/// '+123(115-129)'처럼 현재값 뒤에 붙는 계층 범위 → [(현재값, 범위 앞 수, 범위 뒤 수)]
+/// (`(-?\d+(?:\.\d+)?)\s*\(\s*(-?\d+(?:\.\d+)?)\s*[-–~]\s*(-?\d+(?:\.\d+)?)`)
+fn tier_rolls(text: &str) -> Vec<(f64, f64, f64)> {
     let nums = numbers(text);
+    let num = |(a, b): (usize, usize)| text[a..b].parse::<f64>().unwrap_or(0.0);
     let mut out = Vec::new();
     let mut k = 0;
     while k < nums.len() {
@@ -1200,7 +1201,11 @@ fn tier_mins(text: &str) -> Vec<f64> {
             if let Some(&(s2, e2)) = nums.iter().find(|n| n.0 == off) {
                 let tail = text[e2..].trim_start();
                 if tail.starts_with('-') || tail.starts_with('–') || tail.starts_with('~') {
-                    out.push(text[s2..e2].parse().unwrap_or(0.0));
+                    // 뒤 수: '115-129'는 숫자 찾기가 '-129'로 읽는다 → 이음표 '-'에 바로 붙은 '-'는 떼고 읽는다
+                    let hi = nums.iter().find(|n| n.0 >= e2).map(|&(s3, e3)| {
+                        if text[e2..s3].trim().is_empty() && text[s3..].starts_with('-') { num((s3 + 1, e3)) } else { num((s3, e3)) }
+                    });
+                    out.push((num(nums[k]), num((s2, e2)), hi.unwrap_or(f64::NAN)));
                     // 다음 찾기는 이 범위 뒤에서 (겹치지 않게)
                     k = nums.iter().position(|n| n.0 > e2).unwrap_or(nums.len());
                     continue;
@@ -1210,6 +1215,30 @@ fn tier_mins(text: &str) -> Vec<f64> {
         k += 1;
     }
     out
+}
+
+/// 계층 범위가 좁고 값이 작아 1 차이가 큰 롤인가: 정수 범위, 폭 2 이하, 범위 값 10 이하.
+/// '+6(5-6) 모든 주문 스킬 레벨'을 계층 최소값(5 이상)으로 걸면 한 단계 낮은 5짜리가 다 섞인다 —
+/// 이런 줄은 현재 수치로 건다. 중요한 옵션을 놓치지 않는 쪽으로 넉넉히 잡았다 (사용자 요청, 2026-12-09.
+/// RePoE 옵션 표로 세어 보면 POE2 장비·주얼 옵션 중 최대 저항·스킬 레벨·공격 및 시전 속도 등이 걸린다).
+fn exact_tier(lo: f64, hi: f64) -> bool {
+    lo.fract() == 0.0 && hi.fract() == 0.0 && (hi - lo).abs() <= 2.0 && lo.abs().max(hi.abs()) <= 10.0
+}
+
+/// 계층 범위 하나를 현재값으로 걸지: 사용자가 정했으면(옵션 창에서 수를 눌러) 그대로, 아니면 `exact_tier`
+fn use_now(current: Option<bool>, lo: f64, hi: f64) -> bool {
+    current.unwrap_or_else(|| exact_tier(lo, hi))
+}
+
+/// 줄의 계층 범위마다 걸 하한: 보통은 계층 최소값(같은 계층 이상), 1 차이가 큰 롤(`exact_tier`)은 현재값
+fn tier_floors(text: &str, current: Option<bool>) -> Vec<f64> {
+    tier_rolls(text).into_iter().map(|(cur, lo, hi)| if use_now(current, lo, hi) { cur } else { lo }).collect()
+}
+
+/// 계층 범위의 최소값들 (시험용)
+#[cfg(test)]
+fn tier_mins(text: &str) -> Vec<f64> {
+    tier_rolls(text).into_iter().map(|r| r.1).collect()
 }
 
 /// 수치가 하나뿐인 옵션은 하한을 건다. 같은 계층을 찾는 것이라 현재 값이 아니라 그 계층의
@@ -1248,13 +1277,15 @@ fn pair_numbers(stripped: &str) -> Option<(f64, f64)> {
 }
 
 /// 옵션 한 줄 → 거래소 조건. 보통은 '같은 계층 이상'(롤 범위의 최소값)으로 건다.
-/// current=true(고유 아이템)면 현재값을 최소로 — 고유는 계층이 하나뿐이라 범위 최소값으로 걸면
+/// 1 차이가 큰 롤(`exact_tier`: '+6(5-6) 주문 스킬 레벨')은 현재값으로.
+/// current: None = 위 규칙대로, Some(true) = 현재값, Some(false) = 계층 최소값 (옵션 창에서 수를 눌러 고른 것).
+/// 고유 아이템은 늘 Some(true) — 고유는 계층이 하나뿐이라 범위 최소값으로 걸면
 /// 같은 고유가 전부 걸려 아무 의미가 없다 (사용자 요청, 2026-11-29).
-fn mod_filter(text: &str, sid: &str, negated: bool, current: bool) -> Value {
+fn mod_filter(text: &str, sid: &str, negated: bool, current: Option<bool>) -> Value {
     let stripped = strip_ranges(text);
     // '#~# 추가'처럼 숫자 둘로 된 피해 옵션: 거래소는 두 수의 평균으로 갖고 있다 → 평균으로 건다
     let pair = pair_numbers(&stripped);
-    if current && !sid.contains('|') {
+    if current == Some(true) && !sid.contains('|') {
         if let Some((a, b)) = pair {
             return json!({"id": sid, "value": {"min": round2((a + b) / 2.0)}});
         }
@@ -1286,6 +1317,12 @@ fn mod_filter(text: &str, sid: &str, negated: bool, current: bool) -> Value {
         // 범위가 큰 쪽부터 적혀 있어도(25-20) 가장 약한 쪽(작은 수)을 쓴다.
         let ranges = tier_ranges(text);
         if ranges.len() == 1 {
+            // 1 차이가 큰 롤은 현재 수치로 ('2(3-1)% 감소' → 최소 2% 감소)
+            if let [(cur, lo, hi)] = tier_rolls(text)[..] {
+                if use_now(current, lo, hi) {
+                    return json!({"id": sid, "value": {"max": -cur.abs()}});
+                }
+            }
             let weakest = ranges[0].0.min(ranges[0].1);
             return json!({"id": sid, "value": {"max": -weakest}});
         }
@@ -1297,12 +1334,12 @@ fn mod_filter(text: &str, sid: &str, negated: bool, current: bool) -> Value {
         }
         return json!({"id": sid});
     }
-    let tiers = tier_mins(text);
+    let tiers = tier_floors(text, current);
     if tiers.len() == 1 {
         return json!({"id": sid, "value": {"min": tiers[0]}});
     }
     if let Some((a, b)) = pair {
-        // 같은 계층 이상 = 양쪽 범위 최소값의 평균. 범위가 안 적혀 있으면 현재값의 평균.
+        // 같은 계층 이상 = 양쪽 범위 최소값의 평균 (1 차이가 큰 쪽은 현재값). 범위가 안 적혀 있으면 현재값의 평균.
         let (a, b) = if tiers.len() == 2 { (tiers[0], tiers[1]) } else { (a, b) };
         if tiers.len() == 2 || tiers.is_empty() {
             return json!({"id": sid, "value": {"min": round2((a + b) / 2.0)}});
@@ -1519,6 +1556,7 @@ pub fn build_query_with(
     let enchants = enchant_groups(defs, item, sd);
     let mut picked: Vec<(&str, Vec<String>, &str, &String)> = Vec::new(); // (구역, 줄들, 이름, 옵션 키)
     let dirs = dirs_of(selected);
+    let bases = bases_of(selected);
     for key in selected {
         let Some((prefix, idx)) = key.split_once(':') else { continue };
         let Ok(i) = idx.parse::<usize>() else { continue };
@@ -1566,6 +1604,8 @@ pub fn build_query_with(
         let mut any_of: Vec<(Vec<Value>, Value, &str, String)> = Vec::new();
         for (section, group, label, key) in &picked {
             let dir = dirs.get(key.as_str()).copied();
+            // 기준값: 고유는 늘 현재값, 그 밖엔 옵션 창에서 고른 것 (없으면 mod_filter의 규칙)
+            let current = if item.rarity == "고유" { Some(true) } else { bases.get(key.as_str()).copied() };
             let (matched, missed) = match_mods(defs, section, group, &item.prop_labels, variant, sd, en);
             info.unmatched.extend(missed.iter().map(|l| format!("{label}: {}", strip_ranges(l))));
             info.used_local |= matched.iter().any(|m| m.2);
@@ -1573,7 +1613,7 @@ pub fn build_query_with(
                 // 숫자 없는 줄('항상 점화 유발')은 문구 틀이 정한 값으로 (그 외는 줄의 숫자로)
                 let filter_of = |sid: &str, negated: bool, value: Option<f64>| match value {
                     Some(v) if !sid.contains('|') => fixed_filter(sid, v),
-                    _ => mod_filter(&text, sid, negated, item.rarity == "고유"),
+                    _ => mod_filter(&text, sid, negated, current),
                 };
                 // 사용자가 고른 방향 (옵션 창의 ↑↓–)
                 let with_dir = |mut f: Value| {
@@ -1814,6 +1854,24 @@ pub fn dir_key(key: &str, d: Dir) -> String {
     format!("dir:{key}={}", d.code())
 }
 
+/// 고른 옵션 키와 함께 넘기는 기준값: 'base:{옵션 키}={now|tier}' — 현재 수치 / 같은 계층 최소값
+pub fn base_key(key: &str, now: bool) -> String {
+    format!("base:{key}={}", if now { "now" } else { "tier" })
+}
+
+fn bases_of(selected: &BTreeSet<String>) -> HashMap<String, bool> {
+    selected
+        .iter()
+        .filter_map(|k| k.strip_prefix("base:"))
+        .filter_map(|r| r.rsplit_once('='))
+        .filter_map(|(k, b)| match b {
+            "now" => Some((k.to_string(), true)),
+            "tier" => Some((k.to_string(), false)),
+            _ => None,
+        })
+        .collect()
+}
+
 fn dirs_of(selected: &BTreeSet<String>) -> HashMap<String, Dir> {
     selected
         .iter()
@@ -1898,6 +1956,12 @@ pub struct Cond {
     pub dir: Dir,
     /// 기억 키와 줄 부호 (줄의 수 × 부호 = 거래소 값) — 화살표를 바꾸면 거래소 값 기준으로 바꿔 적는다
     pub mem: (String, f64),
+    /// 기준값을 현재 수치로 했을 때 보여 줄 수 (↑, ↓). `nums`는 같은 계층 최소값 기준
+    pub nums_now: (String, String),
+    /// 기본 기준값이 현재 수치인가: 사용자가 바꾼 것 → 규칙(`exact_tier`, 고유는 늘 현재)
+    pub now: bool,
+    /// 수를 눌러 기준값을 바꿀 수 있는가 — 두 기준의 수가 같으면(롤이 계층 최소값이거나 범위가 없으면) 바꿔도 그대로라 못 바꾼다
+    pub toggle: bool,
 }
 
 /// 줄 기준 방향 ↔ 거래소 값 기준 (sign: 줄의 수와 거래소 값의 부호 관계)
@@ -1946,9 +2010,10 @@ pub fn mod_conditions(defs: &Defs, item: &ParsedItem) -> HashMap<String, Cond> {
         let sign = line_sign(line, t);
         let mem_key = crate::optdirs::key_of(item.game, id);
         let dir = crate::optdirs::get(&mem_key).map_or(rule, |d| from_trade(d, sign));
-        // 방향마다 실제 검색이 걸 값을 그대로 만들어 본다 (방향이 바뀌면 기준값이 등급 범위의 반대쪽 끝으로 옮겨 간다)
-        let shown = |d: Dir| {
-            let sel: BTreeSet<String> = [key.clone(), dir_key(&key, d)].into_iter().collect();
+        // 방향·기준값마다 실제 검색이 걸 값을 그대로 만들어 본다 (방향이 바뀌면 기준값이 등급 범위의 반대쪽 끝으로 옮겨 간다)
+        let shown = |d: Dir, now: Option<bool>| {
+            let mut sel: BTreeSet<String> = [key.clone(), dir_key(&key, d)].into_iter().collect();
+            sel.extend(now.map(|n| base_key(&key, n)));
             let (q, _) = build_query(defs, item, &sel, "securable", Variant::Auto);
             let v = q["query"]["stats"]
                 .as_array()
@@ -1959,8 +2024,15 @@ pub fn mod_conditions(defs: &Defs, item: &ParsedItem) -> HashMap<String, Cond> {
                 .unwrap_or(t);
             short_g(v * sign)
         };
-        let nums = (shown(Dir::Up), shown(Dir::Down));
-        out.insert(key, Cond { nums, dir, mem: (mem_key, sign) });
+        let nums = (shown(Dir::Up, Some(false)), shown(Dir::Down, Some(false)));
+        let nums_now = (shown(Dir::Up, Some(true)), shown(Dir::Down, Some(true)));
+        let toggle = nums != nums_now;
+        // 기본 기준값: 사용자가 바꾼 것 → 규칙대로 걸었을 때 현재 수치 쪽과 같은가
+        let now = match crate::optdirs::get_base(&mem_key) {
+            Some(n) if toggle => n,
+            _ => (shown(Dir::Up, None), shown(Dir::Down, None)) == nums_now,
+        };
+        out.insert(key, Cond { nums, dir, mem: (mem_key, sign), nums_now, now, toggle });
     }
     out
 }
@@ -2350,26 +2422,44 @@ mod tests {
         assert_eq!(strip_ranges("(설명 괄호) 그대로"), "(설명 괄호) 그대로");
         assert_eq!(tier_mins("생명력 최대치 +123(115-129)"), vec![115.0]);
         assert_eq!(tier_mins("1(1-3)~34(31-43)"), vec![1.0, 31.0]);
-        assert_eq!(mod_filter("+123(115-129) 최대 생명력", "x", false, false)["value"]["min"], 115.0);
-        assert_eq!(mod_filter("화염 저항 +32%", "x", false, false)["value"]["min"], 32.0);
+        assert_eq!(mod_filter("+123(115-129) 최대 생명력", "x", false, None)["value"]["min"], 115.0);
+        assert_eq!(mod_filter("화염 저항 +32%", "x", false, None)["value"]["min"], 32.0);
         // '#~# 추가'는 평균: 같은 계층 이상 = 범위 최소값들의 평균 (1+31)/2
-        assert_eq!(mod_filter("1(1-3)~34(31-43) 추가", "x", false, false)["value"]["min"], 16.0);
-        assert_eq!(mod_filter("공격 시 물리 피해 10~20 추가", "x", false, false)["value"]["min"], 15.0);
+        assert_eq!(mod_filter("1(1-3)~34(31-43) 추가", "x", false, None)["value"]["min"], 16.0);
+        assert_eq!(mod_filter("공격 시 물리 피해 10~20 추가", "x", false, None)["value"]["min"], 15.0);
         // 선택지형 옵션: id와 선택지를 나누고 문구 속 숫자는 쓰지 않는다
-        let f = mod_filter("추가된 소형 패시브 스킬 효과: 비-피해 상태 이상 효과 10% 증가", "enchant.stat_3948993189|23", false, false);
+        let f = mod_filter("추가된 소형 패시브 스킬 효과: 비-피해 상태 이상 효과 10% 증가", "enchant.stat_3948993189|23", false, None);
         assert_eq!(f, json!({"id": "enchant.stat_3948993189", "value": {"option": 23}}));
         // '감소'로 보이는 '증가' 스탯: 값이 음수 → 같은 계층 이상 = 가장 약한 감소 이하
-        let f = mod_filter("플레이어에게 적용되는 중독 지속시간 24(25-20)% 감소", "x", true, false);
+        let f = mod_filter("플레이어에게 적용되는 중독 지속시간 24(25-20)% 감소", "x", true, None);
         assert_eq!(f["value"]["max"], -20.0);
-        assert_eq!(mod_filter("무언가 30% 감소", "x", true, false)["value"]["max"], -30.0);
+        assert_eq!(mod_filter("무언가 30% 감소", "x", true, None)["value"]["max"], -30.0);
         // 고유: 현재값을 최소로 (범위 최소값 아님)
-        assert_eq!(mod_filter("+123(115-129) 최대 생명력", "x", false, true)["value"]["min"], 123.0);
-        assert_eq!(mod_filter("플레이어에게 적용되는 중독 지속시간 24(25-20)% 감소", "x", true, true)["value"]["max"], -24.0);
-        assert_eq!(mod_filter("1(1-3)~34(31-43) 추가", "x", false, true)["value"]["min"], 17.5);
+        assert_eq!(mod_filter("+123(115-129) 최대 생명력", "x", false, Some(true))["value"]["min"], 123.0);
+        assert_eq!(mod_filter("플레이어에게 적용되는 중독 지속시간 24(25-20)% 감소", "x", true, Some(true))["value"]["max"], -24.0);
+        assert_eq!(mod_filter("1(1-3)~34(31-43) 추가", "x", false, Some(true))["value"]["min"], 17.5);
         assert_eq!(pair_numbers("골렘이 주는 공격 물리 피해 3-7 추가"), Some((3.0, 7.0)));
         assert_eq!(pair_numbers("화염 저항 +30%"), None);
-        assert_eq!(mod_filter("효과 10% 증가", "enchant.stat_1|23", false, true)["value"]["option"], 23);
+        assert_eq!(mod_filter("효과 10% 증가", "enchant.stat_1|23", false, Some(true))["value"]["option"], 23);
         assert_eq!(tier_ranges("24(25-20)% 감소"), vec![(25.0, 20.0)]);
+        // 계층 범위 읽기: 현재값·앞 수·뒤 수 ('115-129'의 '-'는 이음표)
+        assert_eq!(tier_rolls("+123(115-129) 최대 생명력"), vec![(123.0, 115.0, 129.0)]);
+        assert_eq!(tier_rolls("-9(-10--8)"), vec![(-9.0, -10.0, -8.0)]);
+        assert_eq!(tier_rolls("1(1-3)~34(31-43) 추가"), vec![(1.0, 1.0, 3.0), (34.0, 31.0, 43.0)]);
+        // 1 차이가 큰 롤(정수, 폭 2 이하, 값 10 이하)은 현재 수치로
+        let min = |t: &str| mod_filter(t, "x", false, None)["value"]["min"].as_f64().unwrap();
+        assert_eq!(min("모든 주문 스킬 레벨 +6(5-6)"), 6.0);
+        assert_eq!(min("모든 주문 스킬 레벨 +5(5-6)"), 5.0);
+        assert_eq!(min("번개 저항 최대치 +2(1-3)%"), 2.0); // 폭 2
+        assert_eq!(min("공격 및 시전 속도 8(7-8)% 증가"), 8.0);
+        assert_eq!(min("모든 능력치 +10(8-10)"), 10.0); // 값 10까지
+        assert_eq!(min("민첩 +9(8-12)"), 8.0); // 폭 4 → 계층 최소값
+        assert_eq!(min("모든 원소 저항 +12(11-13)%"), 11.0); // 값 10 넘음 → 계층 최소값
+        assert_eq!(min("초당 생명력 재생 1.5(1.2-1.8)"), 1.2); // 소수 → 계층 최소값
+        assert_eq!(min("번개 피해 1(1-2)~4(3-4) 추가"), 2.5); // 양 끝 다 현재값 → (1+4)/2
+        assert_eq!(min("번개 피해 2(1-2)~34(31-43) 추가"), 16.5); // 앞만 현재값 → (2+31)/2
+        assert_eq!(mod_filter("무언가 2(3-1)% 감소", "x", true, None)["value"]["max"], -2.0);
+        assert_eq!(mod_filter("무언가 24(25-20)% 감소", "x", true, None)["value"]["max"], -20.0);
         // 방향 낱말 뒤집기는 양쪽으로, 섞여 있어도 한 번에
         assert_eq!(flip_direction("받는 피해 10% 감소"), "받는 피해 10% 증가");
         assert_eq!(flip_direction("받는 피해 10% 증가"), "받는 피해 10% 감소");

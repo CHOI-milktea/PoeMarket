@@ -473,6 +473,10 @@ fn on_ui(main: HWND) {
                 optdirs::set_user(&key, d);
                 log!("옵션 방향 기억: {key} → {}", d.code());
             }
+            overlay::Action::RememberBase(key, now) => {
+                optdirs::set_base(&key, now);
+                log!("옵션 기준값 기억: {key} → {}", if now { "현재 수치" } else { "같은 계층" });
+            }
             overlay::Action::OpenUrl(url) => {
                 log!("브라우저로 열기: {url}");
                 tray::open_str(&url);

@@ -5,6 +5,7 @@
 //! 표를 만든 스크립트는 저장소에 없다). 표에 없는 옵션은 부르는 쪽의 기존 규칙을 쓴다.
 //! 사용자가 옵션 창에서 화살표를 바꾸면 실행 파일 옆 `option_dirs.json`에 적고, 표보다 먼저 쓴다.
 //! 키는 '게임|거래소 번호'('poe1|stat_3299347043') — 구역(explicit/implicit …)이 달라도 번호가 같으면 같은 옵션.
+//! 옵션 창에서 수를 눌러 바꾼 기준값(현재 수치 / 같은 계층 최소값)도 같은 파일에 '키#base'로 적는다.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -86,10 +87,33 @@ pub fn get(key: &str) -> Option<TradeDir> {
     with_user(|m| m.get(key).and_then(|s| TradeDir::parse(s))).or_else(|| defaults().get(key).copied())
 }
 
+/// 기준값 기억 키: 방향과 같은 파일에 '옵션 키#base' = "now"(현재 수치) | "tier"(같은 계층 최소값)
+fn base_of(key: &str) -> String {
+    format!("{key}#base")
+}
+
+/// 사용자가 고른 기준값 (Some(true) = 현재 수치). 고른 적 없으면 None (부르는 쪽 규칙)
+pub fn get_base(key: &str) -> Option<bool> {
+    with_user(|m| match m.get(&base_of(key)).map(String::as_str) {
+        Some("now") => Some(true),
+        Some("tier") => Some(false),
+        _ => None,
+    })
+}
+
+/// 사용자가 바꾼 기준값을 적는다 (파일에 바로)
+pub fn set_base(key: &str, now: bool) {
+    put(base_of(key), if now { "now" } else { "tier" });
+}
+
 /// 사용자가 바꾼 방향을 적는다 (파일에 바로)
 pub fn set_user(key: &str, d: TradeDir) {
+    put(key.to_string(), d.code());
+}
+
+fn put(key: String, value: &str) {
     let text = with_user(|m| {
-        m.insert(key.to_string(), d.code().to_string());
+        m.insert(key, value.to_string());
         let sorted: std::collections::BTreeMap<_, _> = m.iter().collect();
         serde_json::to_vec_pretty(&sorted).ok()
     });
