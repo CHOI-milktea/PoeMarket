@@ -2507,7 +2507,7 @@ mod client_compare {
         if std::env::var("LIVE2").is_err() {
             return;
         }
-        let http = Http::new("").unwrap();
+        let http = Http::new().unwrap();
         let leagues = http.trade_get("/api/trade2/data/leagues").expect("리그 목록");
         let ids: Vec<String> =
             leagues["result"].as_array().into_iter().flatten().filter_map(|l| l["id"].as_str().map(str::to_string)).collect();
@@ -2568,7 +2568,7 @@ mod client_compare {
         if std::env::var("LIVE_DEF").is_err() {
             return;
         }
-        let http = Http::new("").unwrap();
+        let http = Http::new().unwrap();
         for (game, api, group) in [(Game::Poe1, "trade", "armour_filters"), (Game::Poe2, "trade2", "equipment_filters")] {
             let leagues = http.trade_get(&format!("/api/{api}/data/leagues")).expect("리그 목록");
             let league = leagues["result"]
@@ -2667,7 +2667,7 @@ mod client_compare {
         if std::env::var("LIVE2").is_err() {
             return;
         }
-        let http = Http::new("").unwrap();
+        let http = Http::new().unwrap();
         let league = std::env::var("LEAGUE").unwrap_or_else(|_| "Forbidden Rites".into());
         for (name, value) in [("값 없음", None), ("14 이상", Some(14)), ("30 이상", Some(30))] {
             let mut f = json!({"id": "skill.galvanic_field"});
@@ -2690,7 +2690,7 @@ mod client_compare {
     #[ignore]
     fn live_maim() {
         let Ok(league) = std::env::var("LEAGUE") else { return };
-        let http = Http::new("").unwrap();
+        let http = Http::new().unwrap();
         for value in [None, Some(100.0)] {
             let mut f = json!({"id": "explicit.stat_4164174520"});
             if let Some(v) = value {
@@ -3166,7 +3166,7 @@ mod coverage {
     #[ignore]
     fn coverage() {
         let (Ok(cache_dir), Ok(out_dir)) = (std::env::var("CACHE_DIR"), std::env::var("CMP_DIR")) else { return };
-        let http = std::env::var("ONLINE").is_ok().then(|| Http::new("").unwrap());
+        let http = std::env::var("ONLINE").is_ok().then(|| Http::new().unwrap());
         let cache = Cache::new(std::path::PathBuf::from(cache_dir));
         for (game, env) in [(Game::Poe1, "POE1_GGPK"), (Game::Poe2, "POE2_GGPK")] {
             let Ok(ggpk) = std::env::var(env) else { continue };
@@ -3339,7 +3339,7 @@ mod live_ids {
         let Ok(ids) = std::env::var("LIVE_IDS") else { return };
         let game = if std::env::var("GAME").as_deref() == Ok("poe1") { Game::Poe1 } else { Game::Poe2 };
         let api = if game == Game::Poe1 { "trade" } else { "trade2" };
-        let http = Http::new("").unwrap();
+        let http = Http::new().unwrap();
         let leagues = http.trade_get(&format!("/api/{api}/data/leagues")).expect("리그 목록");
         let league = leagues["result"]
             .as_array()
@@ -3407,7 +3407,7 @@ mod live_query {
         let Ok(qs) = std::env::var("LIVE_QUERY") else { return };
         let game = if std::env::var("GAME").as_deref() == Ok("poe1") { Game::Poe1 } else { Game::Poe2 };
         let api = if game == Game::Poe1 { "trade" } else { "trade2" };
-        let http = Http::new("").unwrap();
+        let http = Http::new().unwrap();
         let leagues = http.trade_get(&format!("/api/{api}/data/leagues")).expect("리그 목록");
         let league = leagues["result"]
             .as_array()

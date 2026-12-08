@@ -475,7 +475,7 @@ impl Overlay {
     pub fn create(scale: f64) -> bool {
         unsafe {
             let hinst = GetModuleHandleW(null());
-            let class = wide("PoeMarketRsOverlay");
+            let class = wide("PoeMarketOverlay");
             let mut wc: WNDCLASSW = std::mem::zeroed();
             wc.lpfnWndProc = Some(wndproc);
             wc.hInstance = hinst;

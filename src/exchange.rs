@@ -1397,7 +1397,7 @@ mod tests {
             if std::env::var("ONLINE").is_ok_and(|v| v.contains(&game.code().to_string())) {
                 let mut w = Warm::new(game, league.into());
                 w.game_dir = Some(gdir.into());
-                w.refresh(Some(&Http::new("").unwrap()), &cache).expect("받기");
+                w.refresh(Some(&Http::new().unwrap()), &cache).expect("받기");
             }
             // 기존 다리: 게임 데이터 캐시를 잠시 치운다 (남아 있으면 그 ggpk 경로로 게임 데이터를 쓴다)
             let name = crate::client::file_name(game);

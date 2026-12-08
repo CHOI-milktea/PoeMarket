@@ -526,7 +526,7 @@ mod en_online {
     fn en_stats_online() {
         let Ok(dir) = std::env::var("EN_CACHE") else { return };
         let cache = Cache::new(std::path::PathBuf::from(dir));
-        let http = Http::new("").unwrap();
+        let http = Http::new().unwrap();
         for game in [Game::Poe1, Game::Poe2] {
             let t0 = std::time::Instant::now();
             let raw = get_en_stats(Some(&http), &cache, game, None).expect("받기");

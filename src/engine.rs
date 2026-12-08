@@ -93,7 +93,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(cfg: &Config, cache_dir: std::path::PathBuf, online: bool) -> Arc<Engine> {
-        let http = if online { Http::new(&cfg.str("poesessid")).map_err(|e| crate::log!("{e}")).ok() } else { None };
+        let http = if online { Http::new().map_err(|e| crate::log!("{e}")).ok() } else { None };
         Self::with_http(cfg, cache_dir, http)
     }
 
@@ -707,7 +707,7 @@ mod tests {
     fn staged_online() {
         let Ok(dir) = std::env::var("CACHE_DIR") else { return };
         let cache = Cache::new(std::path::PathBuf::from(&dir));
-        let http = Http::new("").unwrap();
+        let http = Http::new().unwrap();
         let mut w = Warm::new(Game::Poe1, std::env::var("LEAGUE_POE1").unwrap_or_else(|_| "Covens".into()));
         let t0 = std::time::Instant::now();
         println!("정의 새로 받아야 함: {}", crate::defs::needs_refresh(&cache, Game::Poe1, Some(&w.league)));
@@ -882,7 +882,7 @@ mod memory_test {
         let Ok(dir) = std::env::var("CACHE_DIR") else { return };
         let base = snap("시작");
         // 1) HTTPS 한 번: TLS(SChannel)·소켓·DNS DLL이 올라오고 연결이 풀에 남는다
-        let http = Http::new("").unwrap();
+        let http = Http::new().unwrap();
         let r = http.get("https://poe.ninja/docs/api", 15).map(|r| r.status);
         println!("   (통신 결과 {r:?})");
         let after_net = snap("HTTPS 한 번 뒤");
@@ -927,7 +927,7 @@ mod memory_online_test {
     fn memory_online() {
         let Ok(dir) = std::env::var("CACHE_DIR") else { return };
         snap("시작");
-        let http = Http::new("").unwrap();
+        let http = Http::new().unwrap();
         let cache = Cache::new(std::path::PathBuf::from(&dir));
         for n in 1..=3 {
             let mut w = Warm::new(Game::Poe1, "Covens".into());

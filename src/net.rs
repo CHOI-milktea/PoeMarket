@@ -1,6 +1,6 @@
 //! HTTPS 통신 (Windows 내장 TLS) — 거래소 요청 제한 지키기, 교환소·poe.ninja·GitHub 요청.
 //!
-//! - 거래소(poe.kakaogames.com): 브라우저 같은 헤더 + (있으면) POESESSID 쿠키.
+//! - 거래소(poe.kakaogames.com): 브라우저 같은 헤더 (로그인 정보는 보내지 않는다).
 //!   응답 헤더로 배운 제한을 지켜 보내기 전에 스스로 기다린다 — 429를 맞으면 IP가 몇 분씩 막힌다.
 //! - 그 밖(GGG 교환소 CDN, poe.ninja, 글로벌 static, RePoE): 크롬 UA 안에 앱 이름·버전을 끼운
 //!   UA (Awakened PoE Trade와 같은 방식 — 알아볼 수는 있으면서 형태는 평범하다).
@@ -164,7 +164,6 @@ impl RateLimiter {
 
 pub struct Http {
     agent: ureq::Agent,
-    poesessid: String,
     limiter: RateLimiter,
     cx_ua: String,
     /// 시험: 통신 대신 응답을 돌려준다 (있으면 실제로는 한 번도 보내지 않는다)
@@ -177,7 +176,7 @@ pub struct Http {
 pub type Replay = Arc<dyn Fn(&str, &str, Option<&Value>) -> Option<(u16, Vec<u8>)> + Send + Sync>;
 
 impl Http {
-    pub fn new(poesessid: &str) -> Result<Http, String> {
+    pub fn new() -> Result<Http, String> {
         let tls = native_tls::TlsConnector::new().map_err(|e| format!("TLS 준비 실패: {e}"))?;
         let agent = ureq::AgentBuilder::new()
             .tls_connector(Arc::new(tls))
@@ -186,7 +185,6 @@ impl Http {
             .build();
         Ok(Http {
             agent,
-            poesessid: poesessid.to_string(),
             limiter: RateLimiter { inner: Mutex::new(Limits::default()) },
             cx_ua: format!(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) PoeMarket/{} Chrome/126.0.0.0 Safari/537.36",
@@ -200,7 +198,7 @@ impl Http {
     /// 시험: 통신하지 않고 replay가 주는 응답으로 움직이는 Http — 요청을 만들고 응답을 읽는 원래 코드는 그대로 탄다
     #[cfg(test)]
     pub fn replay(f: Replay) -> Http {
-        let mut h = Http::new("").expect("Http");
+        let mut h = Http::new().expect("Http");
         h.replay = Some(f);
         h
     }
@@ -225,24 +223,19 @@ impl Http {
     }
 
     fn trade_req(&self, method: &str, path: &str, timeout: u64) -> ureq::Request {
-        let mut req = self
-            .agent
+        self.agent
             .request(method, &format!("{BASE}{path}"))
             .timeout(Duration::from_secs(timeout))
             .set("User-Agent", TRADE_UA)
             .set("Accept", "application/json")
             .set("Origin", BASE)
-            .set("Referer", &format!("{BASE}/trade"));
-        if !self.poesessid.is_empty() {
-            req = req.set("Cookie", &format!("POESESSID={}", self.poesessid));
-        }
-        req
+            .set("Referer", &format!("{BASE}/trade"))
     }
 
     /// 403/429/400을 사람이 읽을 오류로 바꾼다.
     fn check(resp: Resp) -> Result<Value, NetError> {
         match resp.status {
-            403 => Err(NetError::Other("접근 거부(403). config.json에 POESESSID를 넣어보세요".into())),
+            403 => Err(NetError::Other("거래소가 요청을 거부했습니다 (403). 잠시 후 다시 시도해 주세요".into())),
             429 => Err(NetError::Other(format!(
                 "요청이 너무 잦음(429). {}초 후 다시 시도",
                 resp.retry_after.map(|w| format!("{w:.0}")).unwrap_or_else(|| "?".into())

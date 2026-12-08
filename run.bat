@@ -2,8 +2,8 @@
 cd /d "%~dp0"
 setlocal
 
-rem Build output outside OneDrive (sync load, file locks).
-set "CARGO_TARGET_DIR=%LOCALAPPDATA%\poe_market_rs\target"
+rem Build output goes to the target folder next to this file.
+set "CARGO_TARGET_DIR=%~dp0target"
 
 rem Quick try-out: builds with the "fast" profile (no LTO, incremental - a few
 rem seconds after a small change instead of ~1.5 minutes), copies the exe into
@@ -30,7 +30,7 @@ if errorlevel 1 (
 )
 
 if not exist "dist\PoeMarket" mkdir "dist\PoeMarket"
-copy /y "%LOCALAPPDATA%\poe_market_rs\target\fast\PoeMarket.exe" "dist\PoeMarket\PoeMarket.exe" >nul
+copy /y "%CARGO_TARGET_DIR%\fast\PoeMarket.exe" "dist\PoeMarket\PoeMarket.exe" >nul
 if errorlevel 1 (
     echo.
     echo Could not replace dist\PoeMarket\PoeMarket.exe - it is probably running.

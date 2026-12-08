@@ -1,8 +1,8 @@
 # PoeMarket
 
 > **이 프로젝트는 Grinding Gear Games와 무관하며, Grinding Gear Games의 승인이나 보증을 받지 않았습니다.**
-> Path of Exile과 관련 이름·그림의 권리는 Grinding Gear Games에 있습니다. 이 저장소에는 게임 데이터(그림·이름 등)가
-> 들어 있지 않으며, 프로그램이 실행될 때 사용자 PC에 설치된 게임 파일에서 읽기만 합니다.
+> Path of Exile과 관련 이름·그림의 권리는 Grinding Gear Games에 있습니다. 이 저장소에는 화면 사진 말고는
+> 게임 데이터(그림·이름 등)가 들어 있지 않으며, 프로그램이 실행될 때 사용자 PC에 설치된 게임 파일에서 읽기만 합니다.
 >
 > *This product isn't affiliated with or endorsed by Grinding Gear Games in any way.*
 
@@ -16,11 +16,18 @@ Path of Exile 1·2 **한글 클라이언트**용 시세 확인 오버레이입�
 
 - **화폐·조각류** — 인게임 화폐 교환소의 시간별 시세를 바로 보여 줍니다. [◀ 이전 시간] / [다음 시간 ▶]로
   지난 시간의 시세도 볼 수 있습니다. 교환소에 없는 품목은 poe.ninja 시세를 씁니다.
+
+  ![시세 창 — POE1 신성한 오브, POE2 엑잘티드 오브](docs/images/price.png)
+
 - **장비 등** — 검색 옵션 창에서 검색 범위·옵션·값 조건을 골라 [검색]하면 거래소 매물을 가져와
   인게임 시세로 환산해 싼 순서로 다시 정렬합니다. [브라우저에서 열기]로 같은 검색을 거래소 웹에서 열 수 있습니다.
   - 값 조건은 줄에 적힌 숫자 기준입니다: ↑ 이 값 이상, ↓ 이 값 이하, – 값 없이 (옵션이 붙어 있기만 하면).
     옵션마다 좋은 쪽이 기본값이고, 바꾸면 기억합니다.
 - **리그 바꾸기**, **글자 크기** (0.7~2배)
+
+  ![검색 옵션 창 · 검색 결과 · 리그 창](docs/images/search.png)
+
+  <sub>사진의 매물 목록은 화면 시험용 예시 데이터입니다.</sub>
 - 한글 이름·옵션 문구·품목 그림은 게임 클라이언트 파일에서 읽어 씁니다 (게임 패치 때만 다시 읽음).
 
 ## 설치와 실행
@@ -60,7 +67,6 @@ Path of Exile 1·2 **한글 클라이언트**용 시세 확인 오버레이입�
 | `rank_by_ingame_rate` | `true` | 매물 가격을 인게임 시세로 환산해 다시 정렬 |
 | `price_pool` | `10` | 다시 정렬할 때 받아 볼 매물 수 |
 | `league_poe1`, `league_poe2` | (자동) | 리그 창에서 고른 리그 |
-| `poesessid` | (없음) | 거래소가 접근을 거부(403)할 때만 넣습니다. **남에게 보여 주지 마세요** (계정 로그인 정보) |
 
 ## 업데이트
 
@@ -81,14 +87,13 @@ Path of Exile 1·2 **한글 클라이언트**용 시세 확인 오버레이입�
 | 방법 | 내용 |
 |---|---|
 | `run.bat` | 빠른 빌드(`fast` 프로필, 몇 초) → `dist\PoeMarket`에 복사 → 실행. 시험용 |
-| `build.bat` | 배포 빌드: 백업 → 테스트(실패하면 멈춤) → 관리자 권한 빌드 → `dist\PoeMarket` → 서명 |
+| `build.bat` | 배포 빌드: 백업 → 테스트(실패하면 멈춤) → 관리자 권한 빌드 → `dist\PoeMarket` → 서명 → 라이선스 파일 |
 | `cargo build --profile fast` | 직접 빌드 (관리자 권한 요청 없음 — 바로 실행해 시험) |
 | `cargo build --release --features admin` | 배포판과 같은 빌드 (UAC 요청) |
 | `cargo test --profile fast` | 테스트 |
 
-- 빌드 산출물(수백 MB~GB)은 `%LOCALAPPDATA%\poe_market_rs\target`에 둡니다. `build.bat`·`run.bat`은
-  `CARGO_TARGET_DIR`로 정하고, cargo를 직접 부를 때는 `CARGO_TARGET_DIR` 환경 변수나 저장소 밖 상위 폴더의
-  `.cargo/config.toml`(`[build] target-dir`)로 정합니다. 저장소 안 설정에는 사용자 경로를 적지 않습니다.
+- 빌드 산출물(수백 MB~GB)은 저장소 안 `target\`에 생깁니다 (git에 올라가지 않음). cargo를 직접 불러도
+  같은 곳이고, `build.bat`·`run.bat`도 그 자리를 씁니다.
 - 서명은 [sign.ps1](sign.ps1)이 합니다. 인증서는 [src/update.rs](src/update.rs)의 `SIGNER` 지문으로 찾으므로
   빌드가 서명하는 인증서와 업데이트가 확인하는 인증서가 늘 같습니다. 개인키는 Windows 인증서 저장소에만 있고
   저장소에는 들어가지 않습니다. 그 인증서가 없는 PC에서는 서명 없이 빌드되며, 실행은 되지만 업데이트로 배포할 수는 없습니다.
@@ -98,10 +103,12 @@ Path of Exile 1·2 **한글 클라이언트**용 시세 확인 오버레이입�
 ### 새 버전 내기
 
 1. `Cargo.toml`의 `version`을 올립니다 (예: `0.1.0` → `0.1.1`).
-2. `build.bat` → 서명된 `dist\PoeMarket\PoeMarket.exe`.
+2. `build.bat` → 서명된 `dist\PoeMarket\PoeMarket.exe`와 `LICENSE.txt`·`THIRD-PARTY-NOTICES.txt`.
+   의존성이 바뀌었으면 `THIRD-PARTY-NOTICES.txt`도 새로 쓰입니다.
 3. 소스를 커밋·푸시합니다.
 4. 저장소 → **Releases** → **Draft a new release** → 태그 `v0.1.1`(버전과 같게) → 설명에 바뀐 점
-   (묻는 창에 앞 12줄이 보입니다) → `dist\PoeMarket\PoeMarket.exe`를 끌어다 붙임 → **Publish release**.
+   (묻는 창에 앞 12줄이 보입니다) → `dist\PoeMarket`의 세 파일을 끌어다 붙임 → **Publish release**.
+   업데이트는 `PoeMarket.exe`만 받으므로 파일 이름을 바꾸지 마세요.
 
 서명 인증서를 바꾸면 [src/update.rs](src/update.rs)의 `SIGNER`도 바꿔야 하고, 그 전 버전들은 새 인증서
 빌드를 받지 않습니다 (한 번은 손으로 교체).
@@ -136,3 +143,9 @@ Path of Exile 1·2 **한글 클라이언트**용 시세 확인 오버레이입�
 | [cache.rs](src/cache.rs) | 디스크 캐시 |
 | [config.rs](src/config.rs) | config.json |
 | [util.rs](src/util.rs) | 문자열 변환, 로그, 메모리 측정 |
+
+## 라이선스
+
+[MIT](LICENSE). 실행 파일에 함께 들어가는 오픈소스 라이브러리(Rust 크레이트)의 라이선스는
+[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)에 모았습니다 (`notices.ps1`이 의존성에서 만들며,
+`build.bat`이 빌드할 때마다 새로 씁니다). 모두 MIT·Apache-2.0·Zlib·Unicode-3.0 같은 허용형 라이선스입니다.

@@ -1,4 +1,4 @@
-//! POE 한국 서버 시세검색 — 러스트판.
+//! POE 한국 서버 시세검색.
 //!
 //! 1단계: 상주 뼈대. 트레이 아이콘, 중복 실행 방지, 게임 켜짐·꺼짐 감지,
 //! 게임 중에만 거는 마우스 후크, 로그.
@@ -79,8 +79,8 @@ pub fn main_window() -> Option<HWND> {
 }
 
 // 숨은 창 이름과 중복 실행 방지 뮤텍스 이름
-const CLASS_NAME: &str = "PoeMarketRsTray";
-const MUTEX_NAME: &str = "PoeMarketRs.SingleInstance";
+const CLASS_NAME: &str = "PoeMarketTray";
+const MUTEX_NAME: &str = "PoeMarket.SingleInstance";
 const TIMER_SAFETY: usize = 1;
 const SAFETY_MS: u32 = 10_000;
 
@@ -684,7 +684,7 @@ fn main() {
     }
 
     let label = mouse::button_label(&button);
-    log!("POE 시세검색 (러스트판) 실행 중");
+    log!("POE 시세검색 v{} 실행 중", update::current());
     log!("  {label}: 커서 아래 아이템 조회");
     log!("     화폐·조각류: 시세 즉시 표시  |  그 외: 검색 옵션 선택 후 [검색]");
     log!("  {label} + 휠: 글자 크기 / + 휠 클릭: 리그 변경");

@@ -2,8 +2,8 @@
 cd /d "%~dp0"
 setlocal
 
-rem Build output outside OneDrive (sync load, file locks).
-set "CARGO_TARGET_DIR=%LOCALAPPDATA%\poe_market_rs\target"
+rem Build output goes to the target folder next to this file.
+set "CARGO_TARGET_DIR=%~dp0target"
 
 rem Builds dist\PoeMarket\PoeMarket.exe - a single signed exe.
 rem Settings, price caches and item pictures live next to it.
@@ -70,8 +70,7 @@ rem ---- Build ----------------------------------------------------------------
 rem --features admin embeds a manifest requesting elevation (UAC prompt on
 rem launch). The game runs elevated, and a normal process cannot send it keys
 rem or see its mouse buttons (UIPI), so the release build must be elevated too.
-rem Build output goes to %LOCALAPPDATA%\poe_market_rs\target (CARGO_TARGET_DIR above),
-rem outside OneDrive.
+rem Build output goes to target\ next to this file (CARGO_TARGET_DIR above).
 echo Building...
 "%CARGO%" build --release --features admin
 if errorlevel 1 (
@@ -80,7 +79,7 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-set "OUT=%LOCALAPPDATA%\poe_market_rs\target\release\PoeMarket.exe"
+set "OUT=%CARGO_TARGET_DIR%\release\PoeMarket.exe"
 
 if not exist "dist\PoeMarket" mkdir "dist\PoeMarket"
 copy /y "%OUT%" "dist\PoeMarket\PoeMarket.exe" >nul
@@ -103,6 +102,19 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
+
+rem ---- License files --------------------------------------------------------
+rem notices.ps1 rewrites THIRD-PARTY-NOTICES.txt from the current dependencies
+rem (commit it if it changed). Both files ship next to the exe.
+echo.
+powershell -NoProfile -ExecutionPolicy Bypass -File "notices.ps1"
+if errorlevel 1 (
+    echo Could not write THIRD-PARTY-NOTICES.txt.
+    pause
+    exit /b 1
+)
+copy /y "LICENSE" "dist\PoeMarket\LICENSE.txt" >nul
+copy /y "THIRD-PARTY-NOTICES.txt" "dist\PoeMarket\THIRD-PARTY-NOTICES.txt" >nul
 
 echo.
 for %%A in ("dist\PoeMarket\PoeMarket.exe") do echo Done: dist\PoeMarket\PoeMarket.exe (%%~zA bytes)

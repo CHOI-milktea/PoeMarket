@@ -186,7 +186,7 @@ fn summary(notes: &str) -> String {
 
 fn run(main: HWND, manual: bool) {
     let cur = current();
-    let http = match Http::new("") {
+    let http = match Http::new() {
         Ok(h) => h,
         Err(e) => {
             crate::log!("업데이트 확인 실패: {e}");
