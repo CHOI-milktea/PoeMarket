@@ -45,6 +45,20 @@ pub fn app_dir() -> &'static PathBuf {
     })
 }
 
+/// 파일을 새로 만들어 쓴다: 그 자리에 있던 것(링크 포함)은 먼저 지우고, 새 파일로만 만든다.
+/// 이 프로그램은 관리자 권한이라, 일반 권한으로도 쓸 수 있는 곳(임시 폴더 등)에 이름이 정해진 파일을
+/// 그냥 쓰면 미리 놓아 둔 링크를 따라 엉뚱한 파일을 덮어쓸 수 있다. create_new는 링크를 따라가지 않고,
+/// 지운 사이에 누가 다시 놓아 두면 실패한다.
+pub fn write_fresh(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    f.write_all(bytes)
+}
+
 pub fn log_path() -> PathBuf {
     app_dir().join("poemarket.log")
 }
@@ -82,5 +96,26 @@ pub fn memory_mb() -> (f64, f64) {
         }
         let mb = |b: usize| b as f64 / (1024.0 * 1024.0);
         (mb(pmc.WorkingSetSize), mb(pmc.PagefileUsage))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// 있던 파일은 새것으로 바뀌고, 그 자리가 다른 파일로 이어진 링크여도 링크 너머는 건드리지 않는다
+    /// (심볼릭 링크는 만들 권한이 필요해 하드 링크로 본다 — 둘 다 '그 이름을 지우고 새로 만든다'로 막힌다)
+    #[test]
+    fn write_fresh_does_not_follow_links() {
+        let dir = std::env::temp_dir().join(format!("poemarket_write_fresh_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (target, link) = (dir.join("target.txt"), dir.join("link.txt"));
+        std::fs::write(&target, b"keep").unwrap();
+        std::fs::hard_link(&target, &link).unwrap();
+        super::write_fresh(&link, b"new").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&link).unwrap(), b"new");
+        super::write_fresh(&link, b"again").unwrap(); // 있던 파일 다시 쓰기
+        assert_eq!(std::fs::read(&link).unwrap(), b"again");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

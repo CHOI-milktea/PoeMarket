@@ -120,7 +120,7 @@ const NOTICES: &str = include_str!("../THIRD-PARTY-NOTICES.txt");
 pub fn open_licenses() {
     let path = std::env::temp_dir().join("PoeMarket-licenses.txt");
     let text = format!("PoeMarket v{}\r\n\r\n{LICENSE}\r\n\r\n{NOTICES}", crate::update::current());
-    match std::fs::write(&path, text) {
+    match crate::util::write_fresh(&path, text.as_bytes()) {
         Ok(()) => open(&path),
         Err(e) => crate::log!("라이선스 정보를 쓰지 못했습니다: {e}"),
     }

@@ -1,9 +1,9 @@
 //! HTTPS 통신 (Windows 내장 TLS) — 거래소 요청 제한 지키기, 교환소·poe.ninja·GitHub 요청.
 //!
-//! - 거래소(poe.kakaogames.com): 브라우저 같은 헤더 (로그인 정보는 보내지 않는다).
-//!   응답 헤더로 배운 제한을 지켜 보내기 전에 스스로 기다린다 — 429를 맞으면 IP가 몇 분씩 막힌다.
-//! - 그 밖(GGG 교환소 CDN, poe.ninja, 글로벌 static, RePoE): 크롬 UA 안에 앱 이름·버전을 끼운
-//!   UA (Awakened PoE Trade와 같은 방식 — 알아볼 수는 있으면서 형태는 평범하다).
+//! - 모든 요청이 같은 UA: 크롬 UA 안에 앱 이름·버전(PoeMarket/x.y.z)을 끼운 것
+//!   (Awakened PoE Trade와 같은 방식 — 브라우저인 척하지 않고 어느 프로그램인지 드러낸다).
+//! - 거래소(poe.kakaogames.com): 로그인 정보는 보내지 않는다. 응답 헤더로 배운 요청 제한을 지켜
+//!   보내기 전에 스스로 기다린다 — 429를 맞으면 IP가 몇 분씩 막힌다.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -13,8 +13,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 pub const BASE: &str = "https://poe.kakaogames.com";
-const TRADE_UA: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
 /// 시험: 지금 시각을 옮긴다 (지난 캐시를 '지금'처럼 읽어 보려고)
 #[cfg(test)]
@@ -165,7 +163,7 @@ impl RateLimiter {
 pub struct Http {
     agent: ureq::Agent,
     limiter: RateLimiter,
-    cx_ua: String,
+    ua: String,
     /// 시험: 통신 대신 응답을 돌려준다 (있으면 실제로는 한 번도 보내지 않는다)
     #[cfg(test)]
     replay: Option<Replay>,
@@ -186,7 +184,7 @@ impl Http {
         Ok(Http {
             agent,
             limiter: RateLimiter { inner: Mutex::new(Limits::default()) },
-            cx_ua: format!(
+            ua: format!(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) PoeMarket/{} Chrome/126.0.0.0 Safari/537.36",
                 env!("CARGO_PKG_VERSION")
             ),
@@ -226,10 +224,8 @@ impl Http {
         self.agent
             .request(method, &format!("{BASE}{path}"))
             .timeout(Duration::from_secs(timeout))
-            .set("User-Agent", TRADE_UA)
+            .set("User-Agent", &self.ua)
             .set("Accept", "application/json")
-            .set("Origin", BASE)
-            .set("Referer", &format!("{BASE}/trade"))
     }
 
     /// 403/429/400을 사람이 읽을 오류로 바꾼다.
@@ -282,7 +278,7 @@ impl Http {
             .agent
             .get(url)
             .timeout(Duration::from_secs(timeout))
-            .set("User-Agent", &self.cx_ua)
+            .set("User-Agent", &self.ua)
             .set("Accept", "application/json");
         self.send(req, None)
     }
@@ -293,7 +289,7 @@ impl Http {
             .agent
             .get(url)
             .timeout(Duration::from_secs(timeout))
-            .set("User-Agent", &self.cx_ua)
+            .set("User-Agent", &self.ua)
             .set("Accept", "application/octet-stream");
         self.send(req, None)
     }

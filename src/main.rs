@@ -710,8 +710,10 @@ fn main() {
     if updated {
         log!("v{}로 업데이트했습니다", update::current());
         tray::notify(main, "POE 시세검색 업데이트", &format!("v{}로 업데이트했습니다", update::current()));
-    } else {
+    } else if with(|s| s.cfg.bool("update_check")).unwrap_or(true) {
         update::check(main, false); // 새 버전이 있으면 묻는다 (작업 스레드)
+    } else {
+        log!("업데이트 확인: 꺼 둠 (config.json update_check) — 알림 영역 메뉴로는 확인할 수 있습니다");
     }
 
     unsafe {

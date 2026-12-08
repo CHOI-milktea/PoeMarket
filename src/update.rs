@@ -250,7 +250,7 @@ fn install_at(http: &Http, rel: &Release, exe: &Path) -> Result<(), String> {
     if rel.size > 0 && r.body.len() as u64 != rel.size {
         return Err(format!("내려받은 크기가 다릅니다 ({} / {} 바이트)", r.body.len(), rel.size));
     }
-    std::fs::write(&new, &r.body).map_err(|e| format!("새 파일을 쓰지 못했습니다: {e}"))?;
+    crate::util::write_fresh(&new, &r.body).map_err(|e| format!("새 파일을 쓰지 못했습니다: {e}"))?;
     if let Err(e) = verify(&new) {
         let _ = std::fs::remove_file(&new);
         return Err(e);

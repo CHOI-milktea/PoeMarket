@@ -18,6 +18,7 @@ fn defaults() -> Map<String, Value> {
         "mouse_button": "mouse4",
         "exit_with_game": false,
         "startup_notification": true,
+        "update_check": true,
         "font_scale": 1.0,
         "result_count": 10,
         "search_status": "securable",
