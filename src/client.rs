@@ -366,46 +366,123 @@ impl Ggpk {
         Err(format!("{path} 없음"))
     }
 
-    fn read_file(&mut self, root: u64, path: &str) -> R<Vec<u8>> {
-        let (off, size) = self.find(root, path)?;
-        if size > 1 << 30 {
-            return Err("파일이 너무 큽니다".into());
-        }
-        self.read_at(off, size as usize)
-    }
 }
 
 // ---------------- 번들 ----------------
 
-/// 번들에서 [from, from+len) 구간만 푼다 (그 구간이 걸친 블록만)
-fn unbundle(raw: &[u8], from: usize, len: Option<usize>) -> R<Vec<u8>> {
-    let total = u64_at(raw, 20)? as usize; // 압축 풀린 전체 크기
-    let blocks = u32_at(raw, 36)? as usize;
-    let gran = u32_at(raw, 40)? as usize; // 블록 하나가 풀린 크기
-    if gran == 0 || blocks == 0 {
-        return Err("빈 번들".into());
+/// ggpk 안의 번들 하나. 머리(블록 크기 표)만 읽어 두고, 쓸 블록만 그때그때 ggpk에서 읽어 푼다 —
+/// 번들을 통째로 메모리에 올리지 않는다 (색인 번들은 압축 116MB · 풀면 151MB나 된다).
+struct Bundle {
+    total: usize,    // 풀린 전체 크기
+    gran: usize,     // 블록 하나가 풀린 크기
+    starts: Vec<u64>, // 블록마다 ggpk 안 위치
+    sizes: Vec<u32>, // 블록마다 압축된 크기
+}
+
+impl Bundle {
+    fn open(g: &mut Ggpk, off: u64, size: u64) -> R<Bundle> {
+        if size < 60 {
+            return Err("번들이 잘림".into());
+        }
+        let h = g.read_at(off, 60)?;
+        let total = u64_at(&h, 20)? as usize;
+        let blocks = u32_at(&h, 36)? as usize;
+        let gran = u32_at(&h, 40)? as usize;
+        if gran == 0 || blocks == 0 || blocks > 1 << 24 || blocks.saturating_mul(gran) < total {
+            return Err("번들 머리가 이상합니다".into());
+        }
+        let table = 60 + blocks as u64 * 4;
+        if table > size {
+            return Err("번들이 잘림".into());
+        }
+        let t = g.read_at(off + 60, blocks * 4)?;
+        let sizes: Vec<u32> = t.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let mut starts = Vec::with_capacity(blocks);
+        let mut p = off + table;
+        for &s in &sizes {
+            starts.push(p);
+            p += s as u64;
+        }
+        if p > off + size {
+            return Err("번들이 잘림".into());
+        }
+        Ok(Bundle { total, gran, starts, sizes })
     }
-    let len = len.unwrap_or(total.saturating_sub(from));
-    if from + len > total {
-        return Err("번들 범위 밖".into());
+
+    /// i번째 블록을 풀어 buf에 담는다
+    fn block(&self, g: &mut Ggpk, ex: &mut oozextract::Extractor, i: usize, buf: &mut Vec<u8>) -> R<()> {
+        let n = self.gran.min(self.total.saturating_sub(i * self.gran));
+        let src = g.read_at(self.starts[i], self.sizes[i] as usize)?;
+        buf.clear();
+        buf.resize(n, 0);
+        ex.read_from_slice(&src, buf).map_err(|e| format!("압축 풀기: {e:?}"))?;
+        Ok(())
     }
-    let (first, last) = (from / gran, (from + len).saturating_sub(1) / gran);
-    let mut p = 60 + blocks * 4;
-    let mut out = Vec::with_capacity((last - first + 1) * gran);
-    let mut ex = oozextract::Extractor::new();
-    for i in 0..blocks.min(last + 1) {
-        let size = u32_at(raw, 60 + i * 4)? as usize;
-        if i >= first {
-            let src = raw.get(p..p + size).ok_or("번들이 잘림")?;
-            let n = gran.min(total - i * gran);
-            let mut buf = vec![0u8; n];
-            ex.read_from_slice(src, &mut buf).map_err(|e| format!("압축 풀기: {e:?}"))?;
+
+    /// [from, from+len) 구간만 푼다 (그 구간이 걸친 블록만)
+    fn range(&self, g: &mut Ggpk, from: usize, len: usize) -> R<Vec<u8>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if from + len > self.total || len > 1 << 30 {
+            return Err("번들 범위 밖".into());
+        }
+        let (first, last) = (from / self.gran, (from + len - 1) / self.gran);
+        let mut out = Vec::with_capacity((last - first + 1) * self.gran);
+        let (mut ex, mut buf) = (oozextract::Extractor::new(), Vec::new());
+        for i in first..=last {
+            self.block(g, &mut ex, i, &mut buf)?;
             out.extend_from_slice(&buf);
         }
-        p += size;
+        // 복사본을 만들지 않고 제자리에서 앞뒤를 잘라 낸다
+        out.drain(..from - first * self.gran);
+        if out.len() < len {
+            return Err("번들 범위 밖".into());
+        }
+        out.truncate(len);
+        Ok(out)
     }
-    let skip = from - first * gran;
-    out.get(skip..skip + len).map(<[u8]>::to_vec).ok_or_else(|| "번들 범위 밖".into())
+}
+
+/// 번들을 앞에서부터 블록 하나씩 풀며 읽는 것 (색인처럼 큰 번들을 다 올리지 않고 훑을 때)
+struct Stream<'a> {
+    g: &'a mut Ggpk,
+    b: Bundle,
+    ex: oozextract::Extractor,
+    next: usize, // 다음에 풀 블록
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl<'a> Stream<'a> {
+    fn new(g: &'a mut Ggpk, b: Bundle) -> Self {
+        Stream { g, b, ex: oozextract::Extractor::new(), next: 0, buf: Vec::new(), pos: 0 }
+    }
+
+    fn read(&mut self, out: &mut [u8]) -> R<()> {
+        let mut done = 0;
+        while done < out.len() {
+            if self.pos == self.buf.len() {
+                if self.next >= self.b.sizes.len() {
+                    return Err("번들이 잘림".into());
+                }
+                self.b.block(self.g, &mut self.ex, self.next, &mut self.buf)?;
+                self.next += 1;
+                self.pos = 0;
+            }
+            let n = (out.len() - done).min(self.buf.len() - self.pos);
+            out[done..done + n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            done += n;
+            self.pos += n;
+        }
+        Ok(())
+    }
+
+    fn u32(&mut self) -> R<u32> {
+        let mut b = [0; 4];
+        self.read(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
 }
 
 /// 번들 색인의 경로 해시 (3.21.2부터): 소문자 경로의 MurmurHash64A, 씨앗 0x1337b33f
@@ -435,30 +512,36 @@ fn path_hash(path: &str) -> u64 {
     h
 }
 
-struct Index {
-    bundles: Vec<String>,
-    files: Vec<(u64, u32, u32, u32)>, // (경로 해시, 번들 번호, 번들 안 위치, 크기)
-}
+/// 번들 색인에서 번들 이름들과, 찾는 경로 해시의 (번들 번호, 번들 안 위치, 크기)만 뽑는다.
+/// 색인에는 파일이 400만 개 넘게 있다 — 다 담지 않고 블록 하나씩 풀며 훑고, 파일 목록 뒤의
+/// 경로 표는 쓰지 않으니 풀지도 않는다.
+type Found = HashMap<u64, (u32, u32, u32)>;
 
-fn parse_index(idx: &[u8]) -> R<Index> {
-    let mut p = 0;
-    let nb = u32_at(idx, p)? as usize;
-    p += 4;
+fn read_index(s: &mut Stream, want: &std::collections::HashSet<u64>) -> R<(Vec<String>, Found)> {
+    let nb = s.u32()? as usize;
     let mut bundles = Vec::with_capacity(nb.min(1 << 20));
+    let mut name = Vec::new();
     for _ in 0..nb {
-        let l = u32_at(idx, p)? as usize;
-        let name = idx.get(p + 4..p + 4 + l).ok_or("색인이 잘림")?;
-        bundles.push(String::from_utf8_lossy(name).into_owned());
-        p += 4 + l + 4; // 이름 + 풀린 크기
+        let l = s.u32()? as usize;
+        if l > 4096 {
+            return Err("색인의 번들 이름이 너무 깁니다".into());
+        }
+        name.resize(l, 0);
+        s.read(&mut name)?;
+        bundles.push(String::from_utf8_lossy(&name).into_owned());
+        s.u32()?; // 풀린 크기
     }
-    let nf = u32_at(idx, p)? as usize;
-    p += 4;
-    let mut files = Vec::with_capacity(nf.min(1 << 24));
+    let nf = s.u32()? as usize;
+    let mut found = HashMap::new();
+    let mut rec = [0u8; 20];
     for _ in 0..nf {
-        files.push((u64_at(idx, p)?, u32_at(idx, p + 8)?, u32_at(idx, p + 12)?, u32_at(idx, p + 16)?));
-        p += 20;
+        s.read(&mut rec)?;
+        let hash = u64_at(&rec, 0)?;
+        if want.contains(&hash) {
+            found.insert(hash, (u32_at(&rec, 8)?, u32_at(&rec, 12)?, u32_at(&rec, 16)?));
+        }
     }
-    Ok(Index { bundles, files })
+    Ok((bundles, found))
 }
 
 /// 한글 표가 있을 법한 폴더 (POE2는 data/balance/ 아래) · 옵션 문구 틀 폴더
@@ -479,27 +562,28 @@ fn csd_dirs(game: Game) -> [&'static str; 2] {
 struct Reader {
     g: Ggpk,
     root: u64,
-    index: Index,
-    by_hash: HashMap<u64, (u32, u32, u32)>,
+    bundles: Vec<String>,
+    by_hash: Found,
 }
 
 impl Reader {
     fn open(ggpk: &Path, wanted: &[String]) -> R<Reader> {
         let (mut g, root) = Ggpk::open(ggpk)?;
-        let raw = g.read_file(root, "Bundles2/_.index.bin")?;
-        let index = parse_index(&unbundle(&raw, 0, None)?)?;
+        let (off, size) = g.find(root, "Bundles2/_.index.bin")?;
+        let index = Bundle::open(&mut g, off, size)?;
         // 찾을 경로들의 해시만 골라 둔다 (색인 400만 개를 한 번만 훑는다)
         let want: std::collections::HashSet<u64> = wanted.iter().map(|p| path_hash(p)).collect();
-        let by_hash = index.files.iter().filter(|f| want.contains(&f.0)).map(|f| (f.0, (f.1, f.2, f.3))).collect();
-        Ok(Reader { g, root, index, by_hash })
+        let (bundles, by_hash) = read_index(&mut Stream::new(&mut g, index), &want)?;
+        Ok(Reader { g, root, bundles, by_hash })
     }
 
     /// 경로의 파일 (색인에 없으면 None)
     fn file(&mut self, path: &str) -> R<Option<Vec<u8>>> {
-        let Some(&(bi, off, size)) = self.by_hash.get(&path_hash(path)) else { return Ok(None) };
-        let bundle = self.index.bundles.get(bi as usize).ok_or("번들 번호가 범위 밖")?.clone();
-        let raw = self.g.read_file(self.root, &format!("Bundles2/{bundle}.bundle.bin"))?;
-        unbundle(&raw, off as usize, Some(size as usize)).map(Some)
+        let Some(&(bi, from, size)) = self.by_hash.get(&path_hash(path)) else { return Ok(None) };
+        let name = self.bundles.get(bi as usize).ok_or("번들 번호가 범위 밖")?;
+        let (off, len) = self.g.find(self.root, &format!("Bundles2/{name}.bundle.bin"))?;
+        let bundle = Bundle::open(&mut self.g, off, len)?;
+        bundle.range(&mut self.g, from as usize, size as usize).map(Some)
     }
 
     /// 후보 경로 중 처음 있는 것
@@ -560,14 +644,28 @@ pub(crate) fn extract(ggpk: &Path, game: Game) -> R<ClientData> {
     let mut stats = Vec::new();
     for p in &csd_p {
         let Ok(Some(b)) = r.first(p) else { continue };
-        let u: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        let text = String::from_utf16_lossy(&u);
+        // 중간 u16 배열 없이 바로 글자로 (가장 큰 파일이 30MB라 사본 한 벌이 크다), 원본은 바로 버린다
+        let mut text = String::with_capacity(b.len());
+        let units = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
+        text.extend(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
+        drop(b);
         stats.extend(crate::statdesc::parse_csd(text.trim_start_matches('\u{feff}')));
     }
     Ok(ClientData { names, labels, stats, classes })
 }
 
-/// 경로들의 파일을 한 번에 (색인은 한 번만 푼다). 색인에 없는 경로는 None
+/// 경로들의 파일을 하나씩 꺼내 `each`에 넘긴다 (색인은 한 번만 훑는다). 색인에 없는 경로는 None.
+/// 다 모아 두지 않으니 한 번에 하나만 메모리에 있다. 읽다 실패하면 거기서 멈추고 오류를 돌려준다.
+pub(crate) fn read_each(ggpk: &Path, paths: &[String], mut each: impl FnMut(&String, Option<Vec<u8>>)) -> R<()> {
+    let mut r = Reader::open(ggpk, paths)?;
+    for p in paths {
+        each(p, r.file(p)?);
+    }
+    Ok(())
+}
+
+/// 경로들의 파일을 한 번에 (시험용 — 앱은 read_each로 하나씩)
+#[cfg(test)]
 pub(crate) fn read_files(ggpk: &Path, paths: &[String]) -> R<Vec<Option<Vec<u8>>>> {
     let mut r = Reader::open(ggpk, paths)?;
     paths.iter().map(|p| r.file(p)).collect()
@@ -719,6 +817,48 @@ mod tests {
             println!("  {k} → {:?}", names.get(k));
         }
         assert!(names.len() > 1000);
+    }
+
+    /// 게임 파일 뽑기의 최대 메모리 (POE_GGPK=…\Content.ggpk, POE_GAME=1|2)
+    /// `cargo test --release extract_peak -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn extract_peak() {
+        let Ok(path) = std::env::var("POE_GGPK") else { return };
+        let game = if std::env::var("POE_GAME").as_deref() == Ok("1") { Game::Poe1 } else { Game::Poe2 };
+        let mem = || {
+            let (ws, commit) = crate::util::memory_mb();
+            let (peak, _) = peak_mb();
+            format!("작업 집합 {ws:.0}MB · 커밋 {commit:.0}MB · 최대 작업 집합 {peak:.0}MB")
+        };
+        println!("시작: {}", mem());
+        let t = std::time::Instant::now();
+        let r = Reader::open(Path::new(&path), &["data/balance/korean/baseitemtypes.datc64".to_string()]).unwrap();
+        println!("색인 훑은 뒤: {} (번들 {}개, 찾은 파일 {}개, {:.2}초)", mem(), r.bundles.len(), r.by_hash.len(), t.elapsed().as_secs_f64());
+        drop(r);
+        // 옵션 문구 틀 파일마다 크기와 최대 메모리
+        let paths: Vec<String> = crate::statdesc::FILES.iter().flat_map(|f| csd_dirs(game).map(|d| format!("{d}{f}.csd"))).collect();
+        let mut r = Reader::open(Path::new(&path), &paths).unwrap();
+        for p in &paths {
+            if let Some(b) = r.file(p).unwrap() {
+                println!("  {p}: {:.1}MB → {}", b.len() as f64 / 1e6, mem());
+            }
+        }
+        drop(r);
+        let t = std::time::Instant::now();
+        let data = extract(Path::new(&path), game).unwrap();
+        println!("뽑기 뒤: {} (이름 {}개, {:.2}초)", mem(), data.names.len(), t.elapsed().as_secs_f64());
+    }
+
+    fn peak_mb() -> (f64, f64) {
+        use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        unsafe {
+            let mut c: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+            c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb);
+            (c.PeakWorkingSetSize as f64 / 1e6, c.PeakPagefileUsage as f64 / 1e6)
+        }
     }
 }
 

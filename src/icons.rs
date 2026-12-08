@@ -197,26 +197,22 @@ fn extract(game: Game, ggpk: &Path, arts: &[String]) {
     if std::fs::create_dir_all(&d).is_err() {
         return;
     }
-    let files = match crate::client::read_files(ggpk, arts) {
-        Ok(f) => f,
-        Err(e) => {
-            crate::log!("  화폐 그림을 꺼내지 못했습니다: {e}");
-            return; // 적지 않는다 — 다음에 다시
-        }
-    };
+    // 한 장씩 꺼내 바로 쓴다 (다 모아 두면 POE2만 해도 40MB)
     let (mut ok, mut gone) = (0, Vec::new());
-    for (art, bytes) in arts.iter().zip(files) {
-        match bytes.as_deref().and_then(decode_dds) {
-            Some(icon) => {
-                let p = d.join(file_of(art));
-                let tmp = p.with_extension("tmp");
-                if std::fs::write(&tmp, to_file(&icon)).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
-                    ok += 1;
-                }
+    let read = crate::client::read_each(ggpk, arts, |art, bytes| match bytes.as_deref().and_then(decode_dds) {
+        Some(icon) => {
+            let p = d.join(file_of(art));
+            let tmp = p.with_extension("tmp");
+            if std::fs::write(&tmp, to_file(&icon)).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
+                ok += 1;
             }
-            // 색인에 없거나 모르는 형식 → 다시 찾지 않게 적는다
-            _ => gone.push(art.clone()),
         }
+        // 색인에 없거나 모르는 형식 → 다시 찾지 않게 적는다
+        None => gone.push(art.clone()),
+    });
+    if let Err(e) = read {
+        // 못 읽은 것부터는 적지 않는다 — 다음에 다시
+        crate::log!("  화폐 그림을 꺼내지 못했습니다: {e}");
     }
     if !gone.is_empty() {
         use std::io::Write;
