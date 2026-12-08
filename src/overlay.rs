@@ -1640,12 +1640,15 @@ impl Overlay {
                         round_rect(mem, b, px(2.5 * self.margin(), self.dpi) as f32, BOX, Some((BOX_LINE, any)));
                         if !any {
                             let nr = rect(r.left, r.top, b.left - px(3.0 * self.margin(), self.dpi), r.bottom);
-                            // 지금 방향·기준값으로 검색할 때 실제로 거는 수 — 현재 수치로 검색하면 금색
-                            // (고유 아이템, 계층 최소값이 곧 현재 수치인 줄도 — 색은 어떤 수로 검색하는지만 말한다)
+                            // 지금 방향·기준값으로 검색할 때 실제로 거는 수 — 그 수가 현재 수치 기준의 수와 같으면 금색.
+                            // 색은 줄의 기준값이 아니라 이 방향에서 실제로 거는 수로 정한다: '+10(10-14)'는 같은 계층
+                            // 기준이어도 ↑에선 10(= 현재 수치, 금색), ↓에선 14(파란 회색). 고유 아이템은 늘 금색
                             let now = self.bases.get(key).copied().unwrap_or(false);
-                            let ns = if now { nums_now } else { nums };
-                            let num = if d == crate::search::Dir::Up { &ns.0 } else { &ns.1 };
-                            text(num, &nr, Font::Sm, if now { GOLD } else { CRITERIA }, DT_RIGHT);
+                            let up = d == crate::search::Dir::Up;
+                            let pick = |ns: &(String, String)| if up { ns.0.clone() } else { ns.1.clone() };
+                            let num = pick(if now { nums_now } else { nums });
+                            let gold = num == pick(nums_now);
+                            text(&num, &nr, Font::Sm, if gold { GOLD } else { CRITERIA }, DT_RIGHT);
                         }
                         // 화살표 — 글꼴 글자 대신 상자 크기에 맞춘 선 (줄기 + 머리), 값 없음은 가로줄
                         let (l, t, s) = (b.left as f32, b.top as f32, aw as f32);
