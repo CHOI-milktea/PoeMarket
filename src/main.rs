@@ -578,11 +578,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_APP_UI => on_ui(hwnd),
         WM_APP_FONT => on_font(wparam == 1),
         WM_APP_LEAGUE => start_leagues(hwnd),
-        WM_TIMER if wparam == TIMER_SAFETY => check(hwnd),
+        WM_TIMER if wparam == TIMER_SAFETY => {
+            let lag = mouse::take_max_lag();
+            if lag >= 50 {
+                log!("마우스 후크 응답이 늦었습니다: 최대 {lag} ms (지난 10초)");
+            }
+            check(hwnd);
+        }
         WM_APP_UPDATED => {
+            mouse::stop(); // 끝내는 동안(알림 아이콘 빼기 등) 마우스가 밀리지 않게 먼저 푼다
             if update::restart() {
                 log!("새 버전으로 다시 시작합니다");
                 DestroyWindow(hwnd);
+            } else {
+                check(hwnd); // 계속 쓴다 → 게임이 켜져 있으면 다시 건다
             }
         }
         WM_APP_UPDATE_OFF => {
@@ -595,8 +604,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             DestroyWindow(hwnd);
         }
         WM_DESTROY => {
+            mouse::stop(); // 알림 아이콘 빼기(탐색기를 기다린다)보다 먼저
             tray::remove(hwnd);
-            mouse::stop();
             PostQuitMessage(0);
         }
         m if ids.is_some_and(|i| m == i.shell) => on_shell(hwnd, wparam, lparam),
@@ -696,13 +705,12 @@ fn main() {
     let tray_ok = tray::add(main);
     let shell_ok = unsafe { RegisterShellHookWindow(main) } != 0;
     unsafe { SetTimer(main, TIMER_SAFETY, SAFETY_MS, None) };
-    // 마우스 후크는 되는지 한 번 걸어 본다 (실패하면 시작 알림으로 알린다)
+    // 마우스 후크는 되는지 한 번 걸어 보고 바로 푼다 (실패하면 시작 알림으로 알린다). 실제로는 맨 아래 게임 확인에서 건다 —
+    // 후크가 걸린 동안 메인 스레드가 탐색기를 기다리는 호출(알림 아이콘·풍선)을 하면 PC 전체 마우스가 밀린다
+    // (업데이트 직후 '실행 중'·'업데이트했습니다' 알림, 2026-12-09)
     let mouse_ok = mouse::start(main);
+    mouse::stop();
     with(|s| s.mouse_ok = mouse_ok);
-    check(main); // 이미 게임이 켜져 있으면 바로
-    if with(|s| s.game.is_none()).unwrap_or(true) {
-        mouse::stop(); // 게임이 없으면 바로 푼다 — 켜지면 다시 건다
-    }
 
     let label = mouse::button_label(&button);
     log!("POE 시세검색 v{} 실행 중", update::current());
@@ -735,6 +743,7 @@ fn main() {
     } else {
         log!("업데이트 확인: 꺼 둠 (config.json update_check) — 알림 영역 메뉴로는 확인할 수 있습니다");
     }
+    check(main); // 이미 게임이 켜져 있으면 여기서 후크를 건다 (위 알림을 다 띄운 뒤, 메시지 처리 바로 앞)
 
     unsafe {
         let mut msg: MSG = std::mem::zeroed();

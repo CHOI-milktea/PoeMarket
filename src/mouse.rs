@@ -31,6 +31,13 @@ static TARGET: AtomicPtr<c_void> = AtomicPtr::new(null_mut()); // 결과를 보�
 static BUTTON: AtomicU32 = AtomicU32::new(XBUTTON1);
 static DOWN: AtomicBool = AtomicBool::new(false);
 static USED: AtomicBool = AtomicBool::new(false); // 이번 누름이 조합으로 쓰였는가
+/// 마우스 이벤트가 생긴 뒤 이 후크에 오기까지 가장 오래 걸린 시간(ms) — 메인 스레드가 밀리면 PC 전체 마우스가 버벅인다
+static MAX_LAG: AtomicU32 = AtomicU32::new(0);
+
+/// 지난번 이후 가장 늦은 후크 응답(ms)을 꺼내고 0으로 (메인 스레드 안전망 타이머가 로그에 남긴다)
+pub fn take_max_lag() -> u32 {
+    MAX_LAG.swap(0, Ordering::Relaxed)
+}
 
 pub fn set_button(name: &str) {
     let b = if name.eq_ignore_ascii_case("mouse5") { XBUTTON2 } else { XBUTTON1 };
@@ -77,6 +84,11 @@ fn post(msg: u32, wparam: WPARAM) {
 unsafe extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && lparam != 0 {
         let info = &*(lparam as *const MSLLHOOKSTRUCT);
+        // 이벤트 시각(info.time)도 GetTickCount 기준이다
+        let lag = windows_sys::Win32::System::SystemInformation::GetTickCount().wrapping_sub(info.time);
+        if lag < 60_000 {
+            MAX_LAG.fetch_max(lag, Ordering::Relaxed);
+        }
         let msg = wparam as u32;
         let data = info.mouseData;
         let down = DOWN.load(Ordering::Relaxed);
