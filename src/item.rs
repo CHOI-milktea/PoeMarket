@@ -100,6 +100,8 @@ pub struct ParsedItem {
     pub armour: Option<f64>,
     pub evasion: Option<f64>,
     pub energy_shield: Option<f64>,
+    /// POE2 셉터 등 '정신력: 169' — 베이스와 정신력 옵션이 다 반영된 값
+    pub spirit: Option<f64>,
     pub quality: u32,
     pub corrupted: bool,
     /// 두 번 타락 (corrupted도 참)
@@ -340,6 +342,7 @@ pub fn parse_with(text: &str, game: Game, l: &Labels) -> Result<ParsedItem, Unsu
         armour: None,
         evasion: None,
         energy_shield: None,
+        spirit: None,
         quality: 0,
         corrupted: false,
         twice_corrupted: false,
@@ -629,6 +632,7 @@ pub fn parse_with(text: &str, game: Game, l: &Labels) -> Result<ParsedItem, Unsu
                 x if has(&l.armour, x) => item.armour = first_number(value),
                 x if has(&l.evasion, x) => item.evasion = first_number(value),
                 x if has(&l.energy_shield, x) => item.energy_shield = first_number(value),
+                x if has(&l.spirit, x) => item.spirit = first_number(value),
                 x if has(&l.quality, x) => {
                     // re.search(r"(\d+)")
                     let digits: String = value

@@ -848,13 +848,23 @@ pub fn dps_targets(item: &ParsedItem) -> Vec<(&'static str, &'static str, &'stat
 /// 더해 계산하면 3개가 범위 밖('방어도 및 에너지 보호막 40% 증가' 808 → 891, 거래소는 923으로 걸었다).
 /// 타락: POE1은 타락도 환산(10/10), POE2는 환산하지 않는다(적힌 값 448·460·437·414가 그대로 400~460에 걸림).
 /// 지금 값이 이미 내림된 수라 환산값도 내림한다 (이 아이템 자신이 조건에서 빠지지 않게).
+///
+/// 정신력(POE2 셉터 등)도 같은 묶음(equipment_filters.spirit)이고 속성 줄의 최종값으로 걸린다 — 베이스 정신력에
+/// '정신력 +#'·'#% 증가' 옵션이 다 반영된 값이라 옵션 구성이 달라도 최종 정신력이 같으면 잡힌다.
+/// 퀄리티와 무관해 환산하지 않는다 (2026-12-09 실검색: 정신력 160+ 셉터 5개 모두 속성 줄 160 이상, 퀄 21도 162 = 100 × 1.62).
 pub fn defence_targets(item: &ParsedItem) -> Vec<(&'static str, &'static str, f64, bool)> {
-    let vals = [("ar", "방어도", item.armour), ("ev", "회피", item.evasion), ("es", "에너지 보호막", item.energy_shield)];
+    let vals = [
+        ("ar", "방어도", item.armour, true),
+        ("ev", "회피", item.evasion, true),
+        ("es", "에너지 보호막", item.energy_shield, true),
+        ("spirit", "정신력", item.spirit, false),
+    ];
     let scale = item.quality < 20 && !(item.game == Game::Poe2 && item.corrupted);
     let q = item.quality as f64;
     vals.iter()
-        .filter_map(|&(key, label, v)| {
+        .filter_map(|&(key, label, v, by_quality)| {
             let v = v.filter(|x| *x > 0.0)?;
+            let scale = scale && by_quality;
             let v = if scale { (v * 120.0 / (100.0 + q) + 1e-9).floor() } else { v };
             Some((key, label, v, scale))
         })
@@ -3250,6 +3260,7 @@ mod dump {
             println!("explicit_groups {:?}", it.explicit_groups);
             println!("implicit {:?} fractured {:?} enchant {:?} tagged {:?}", it.implicit_mods, it.fractured_mods, it.enchant_mods, it.tagged_mods);
             println!("loose {:?}", it.loose_lines);
+            println!("수치 옵션 {:?}", defence_options(&it));
             let mods = mod_options_with(&defs, &it, Some(&sd));
             for m in &mods {
                 println!("  옵션 {} 「{}」 {}{}", m.0, m.1, m.3, if m.2 { " ✔기본 체크" } else { "" });
@@ -3317,6 +3328,33 @@ mod defence {
         };
         assert_eq!(defs_less(Game::Poe1), json!({"armour_filters": {"filters": {"ar": {"min": 923.0}}}}));
         assert_eq!(defs_less(Game::Poe2), json!({"equipment_filters": {"filters": {"ar": {"min": 923.0}}}}));
+    }
+
+    /// POE2 셉터 정신력: 속성 줄 최종값 그대로 (퀄리티 환산 없음) → equipment_filters.spirit
+    #[test]
+    fn sceptre_spirit() {
+        let text = "아이템 종류: 셉터
+아이템 희귀도: 희귀
+시험
+성소 셉터
+--------
+퀄리티: +5% (augmented)
+정신력: 161 (augmented)
+--------
+아이템 레벨: 80
+--------
+정신력 61% 증가
+마나 최대치 +20
+";
+        let it = crate::item::parse(text, Game::Poe2).unwrap();
+        assert_eq!(it.spirit, Some(161.0));
+        assert_eq!(defence_targets(&it), vec![("spirit", "정신력", 161.0, false)]);
+        assert_eq!(defence_options(&it)[0].1, "정신력 161+");
+        let mut filters = Map::new();
+        for (key, _, value, _) in defence_targets(&it) {
+            set_filter(&mut filters, defence_group(Game::Poe2), key, json!({"min": value}));
+        }
+        assert_eq!(Value::Object(filters), json!({"equipment_filters": {"filters": {"spirit": {"min": 161.0}}}}));
     }
 }
 
@@ -3719,7 +3757,8 @@ mod live_pseudo {
 }
 
 /// 실제 거래소: 쿼리 JSON을 그대로 보내 매물 수를 본다 (';;'로 여러 개)
-/// `LIVE_QUERY='{"query":…};;{…}' GAME=poe2 cargo test --release live_query -- --ignored --nocapture`
+/// `LIVE_QUERY='{"query":…};;{…}' GAME=poe2 [LEAGUE=Standard] [FETCH=5] cargo test --release live_query -- --ignored --nocapture`
+/// FETCH=n이면 앞 n개 매물의 속성 줄과 옵션도 보여 준다 (검색과 가져오기 사이 8초)
 #[cfg(test)]
 mod live_query {
     use super::*;
@@ -3731,21 +3770,64 @@ mod live_query {
         let game = if std::env::var("GAME").as_deref() == Ok("poe1") { Game::Poe1 } else { Game::Poe2 };
         let api = if game == Game::Poe1 { "trade" } else { "trade2" };
         let http = Http::new().unwrap();
-        let leagues = http.trade_get(&format!("/api/{api}/data/leagues")).expect("리그 목록");
-        let league = leagues["result"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|l| l["id"].as_str())
-            .find(|l| !l.contains("Standard") && !l.starts_with("HC") && !l.contains("Hardcore"))
-            .unwrap()
-            .to_string();
+        let league = std::env::var("LEAGUE").unwrap_or_else(|_| {
+            let leagues = http.trade_get(&format!("/api/{api}/data/leagues")).expect("리그 목록");
+            leagues["result"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|l| l["id"].as_str())
+                .find(|l| !l.contains("Standard") && !l.starts_with("HC") && !l.contains("Hardcore"))
+                .expect("시즌 리그 없음 — LEAGUE=Standard")
+                .to_string()
+        });
+        let fetch: usize = std::env::var("FETCH").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+        let gap = std::time::Duration::from_secs(8);
         for q in qs.split(";;") {
             let v: Value = serde_json::from_str(q).expect("쿼리 JSON");
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            match search(&http, game, &league, &v) {
-                Ok((_, _, total)) => println!("{total}개 ← {}", &q[..q.len().min(160)]),
-                Err(e) => println!("오류 {e} ← {}", &q[..q.len().min(160)]),
+            std::thread::sleep(gap);
+            let (qid, got) = match search(&http, game, &league, &v) {
+                Ok((qid, got, total)) => {
+                    println!("{total}개 ← {}", &q[..q.len().min(160)]);
+                    (qid, got)
+                }
+                Err(e) => {
+                    println!("오류 {e} ← {}", &q[..q.len().min(160)]);
+                    continue;
+                }
+            };
+            let got: Vec<String> = got.into_iter().take(fetch.min(10)).collect();
+            if got.is_empty() {
+                continue;
+            }
+            std::thread::sleep(gap);
+            let path = if game == Game::Poe1 {
+                format!("/api/trade/fetch/{}?query={qid}", got.join(","))
+            } else {
+                let realm = if POE2_REALM.load(Ordering::Relaxed) == 1 { "&realm=poe2" } else { "" };
+                format!("/api/trade2/fetch/{}?query={qid}{realm}", got.join(","))
+            };
+            let data = match http.trade_get(&path) {
+                Ok(d) => d,
+                Err(e) => {
+                    println!("  매물 오류 {e}");
+                    continue;
+                }
+            };
+            for row in data["result"].as_array().into_iter().flatten() {
+                let it = &row["item"];
+                println!("  ■ {} {}", it["name"].as_str().unwrap_or(""), it["typeLine"].as_str().unwrap_or(""));
+                for p in it["properties"].as_array().into_iter().flatten() {
+                    println!("      속성 {} {}", p["name"], p["values"]);
+                }
+                for (k, mods) in it.as_object().into_iter().flatten() {
+                    if !k.ends_with("Mods") {
+                        continue;
+                    }
+                    for m in mods.as_array().into_iter().flatten() {
+                        println!("      {k} {} 「{}」", m["hash"].as_str().unwrap_or(""), m["description"].as_str().unwrap_or(m.as_str().unwrap_or("")));
+                    }
+                }
             }
         }
     }

@@ -62,6 +62,8 @@ pub struct Labels {
     pub armour: Vec<String>,
     pub evasion: Vec<String>,
     pub energy_shield: Vec<String>,
+    /// POE2 셉터 등의 정신력 속성 줄 이름
+    pub spirit: Vec<String>,
     /// 아이템이 가진 속성(로컬 옵션 판단용) — 검색 쪽이 이 낱말로 본다
     pub props: Vec<String>,
     /// 아이템 종류 한글 이름 → 게임 데이터의 영어 id (client.rs ItemClasses). 없으면 비어 있다
@@ -105,6 +107,7 @@ impl Default for Labels {
             armour: v(&["방어도"]),
             evasion: v(&["회피"]),
             energy_shield: v(&["에너지 보호막"]),
+            spirit: v(&["정신력"]),
             props: v(&[
                 "방어도", "회피", "에너지 보호막", "초당 공격 횟수", "물리 피해", "무기 범위", "치명타 확률",
                 "치명타 명중 확률", "재장전 시간",
@@ -115,7 +118,7 @@ impl Default for Labels {
 }
 
 /// 게임 데이터에서 가져올 ClientStrings id (client.rs가 이것만 골라 캐시에 둔다)
-pub const CLIENT_IDS: [&str; 40] = [
+pub const CLIENT_IDS: [&str; 41] = [
     "ItemPopupCorrupted",
     "ItemPopupDoubleCorrupted",
     "ItemPopupImbued",
@@ -148,6 +151,7 @@ pub const CLIENT_IDS: [&str; 40] = [
     "ItemDisplayArmourArmour",
     "ItemDisplayArmourEvasionRating",
     "ItemDisplayArmourEnergyShield",
+    "ItemDisplaySpiritValue",
     "ItemDisplayStringRarity",
     "ItemDisplayStackSize",
     "MutatedUniqueName",
@@ -205,7 +209,7 @@ impl Labels {
         }
         // (문구 id, 담을 목록, 끝에 ':'를 붙이나) — 목록 하나에 문구 여럿이 들어가기도 해서 고르는 함수로
         type Pick = fn(&mut Labels) -> &mut Vec<String>;
-        let table: [(&str, Pick, bool); 27] = [
+        let table: [(&str, Pick, bool); 28] = [
             ("ItemDisplayStringItemLevel", |l| &mut l.item_level, true),
             ("ItemDisplayStackSize", |l| &mut l.stack_size, true),
             ("MutatedUniqueName", |l| &mut l.mutated_name, false),
@@ -233,6 +237,7 @@ impl Labels {
             ("ItemDisplayArmourArmour", |l| &mut l.armour, false),
             ("ItemDisplayArmourEvasionRating", |l| &mut l.evasion, false),
             ("ItemDisplayArmourEnergyShield", |l| &mut l.energy_shield, false),
+            ("ItemDisplaySpiritValue", |l| &mut l.spirit, false),
         ];
         for (id, pick, colon) in table {
             if let Some(s) = get(id) {
@@ -269,7 +274,7 @@ impl Labels {
     pub fn added(&self) -> Vec<(&'static str, String)> {
         let d = Labels::default();
         let mut out = Vec::new();
-        let pairs: [(&'static str, &Vec<String>, &Vec<String>); 22] = [
+        let pairs: [(&'static str, &Vec<String>, &Vec<String>); 23] = [
             ("flags", &self.flags, &d.flags),
             ("corrupted", &self.corrupted, &d.corrupted),
             ("item_level", &self.item_level, &d.item_level),
@@ -291,6 +296,7 @@ impl Labels {
             ("armour", &self.armour, &d.armour),
             ("evasion", &self.evasion, &d.evasion),
             ("energy_shield", &self.energy_shield, &d.energy_shield),
+            ("spirit", &self.spirit, &d.spirit),
             ("props", &self.props, &d.props),
         ];
         for (name, now, base) in pairs {
