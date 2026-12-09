@@ -1022,8 +1022,16 @@ pub fn mod_options(defs: &Defs, item: &ParsedItem) -> Vec<(String, String, bool,
 /// 유사 옵션 합계 (규칙 번호, 합계) — 아이템에 그 합계에 들어가는 옵션이 하나라도 있는 것만.
 /// 옵션 줄마다 지금 수치로 검색 조건을 만들어 본 값을 스탯 번호별로 모아 규칙표(pseudo.rs)대로 더한다.
 /// 옵션 구역(명시·고정·분열·인챈트·룬·제작 …)은 가리지 않는다 — 거래소도 다 더한다
+/// 합쳐질 때만 만든다 (2026-12-09 사용자 요청): 들어가는 옵션 줄이 2개 이상이어야 한다 — 옵션 한 줄뿐이면
+/// 그 줄을 체크하면 되니 유사 줄은 군더더기다. 로컬 옵션(pseudo::LOCAL — 방어구 '에너지 보호막 최대치 +#'는
+/// 속성 줄 '에너지 보호막 N+'로 검색된다)은 줄 수에 안 센다. 고유 아이템은 만들지 않는다 (옵션별 지금 수치로 검색).
 pub fn pseudo_totals(defs: &Defs, item: &ParsedItem) -> Vec<(usize, f64)> {
+    if item.rarity == "고유" {
+        return Vec::new();
+    }
+    let poe1 = item.game == Game::Poe1;
     let mut vals: HashMap<String, f64> = HashMap::new();
+    let mut lines: Vec<HashMap<String, f64>> = Vec::new(); // 옵션 줄마다 (스탯 → 값)
     for (key, ..) in mod_options_with(defs, item, crate::statdesc::get(item.game).as_deref()) {
         if !["mod:", "imod:", "emod:", "fmod:", "tmod:"].iter().any(|p| key.starts_with(p)) {
             continue;
@@ -1031,18 +1039,26 @@ pub fn pseudo_totals(defs: &Defs, item: &ParsedItem) -> Vec<(usize, f64)> {
         let sel: BTreeSet<String> = [key.clone(), base_key(&key, true), dir_key(&key, Dir::Up)].into_iter().collect();
         let (q, _) = build_query(defs, item, &sel, "securable", Variant::Auto);
         // 'count' 묶음(같은 문장의 스탯 후보들)은 어느 스탯인지 몰라 뺀다
+        let mut line: HashMap<String, f64> = HashMap::new();
         for g in q["query"]["stats"].as_array().into_iter().flatten().filter(|g| g["type"] == "and") {
             for f in g["filters"].as_array().into_iter().flatten() {
                 let (Some(id), Some(v)) = (f["id"].as_str(), f["value"]["min"].as_f64().or_else(|| f["value"]["max"].as_f64())) else { continue };
-                *vals.entry(id.rsplit('.').next().unwrap_or(id).to_string()).or_default() += v;
+                let bare = id.rsplit('.').next().unwrap_or(id).to_string();
+                *vals.entry(bare.clone()).or_default() += v;
+                *line.entry(bare).or_default() += v;
             }
         }
+        lines.push(line);
     }
     crate::pseudo::RULES
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.poe2 || item.game == Game::Poe1)
-        .filter_map(|(i, r)| crate::pseudo::total(r, item.game == Game::Poe1, |s| vals.get(s).copied()).filter(|t| *t != 0.0).map(|t| (i, t)))
+        .filter(|(_, r)| r.poe2 || poe1)
+        .filter(|(_, r)| {
+            let joined = |l: &HashMap<String, f64>| crate::pseudo::total(r, poe1, |s| l.get(s).copied().filter(|_| !crate::pseudo::LOCAL.contains(&s))).is_some();
+            lines.iter().filter(|l| joined(l)).count() >= 2
+        })
+        .filter_map(|(i, r)| crate::pseudo::total(r, poe1, |s| vals.get(s).copied()).filter(|t| *t != 0.0).map(|t| (i, t)))
         .collect()
 }
 
@@ -1125,6 +1141,9 @@ pub fn dps_view(item: &ParsedItem) -> Option<DpsView> {
 pub fn dps_pick_label(pick: u8) -> Vec<(&'static str, Option<usize>)> {
     if pick & DMG_ALL == DMG_ALL {
         return vec![("모든", None)];
+    }
+    if pick == 1 {
+        return vec![("물리", Some(0))]; // 물리 하나만이면 줄이지 않고
     }
     let has = |i: usize| pick & (1 << i) != 0;
     let mut parts: Vec<(&'static str, Option<usize>)> = Vec::new();
@@ -3261,6 +3280,12 @@ mod dump {
             println!("implicit {:?} fractured {:?} enchant {:?} tagged {:?}", it.implicit_mods, it.fractured_mods, it.enchant_mods, it.tagged_mods);
             println!("loose {:?}", it.loose_lines);
             println!("수치 옵션 {:?}", defence_options(&it));
+            // 유사 옵션은 앱처럼 전역 문구 틀로 옵션을 찾는다
+            if crate::statdesc::get(game).is_none() {
+                let again = crate::client::extract(std::path::Path::new(&std::env::var(ggpk_env).unwrap()), game).unwrap();
+                crate::statdesc::install(game, crate::statdesc::StatDesc::new(again.stats));
+            }
+            println!("유사 옵션 {:?}", pseudo_totals(&defs, &it).iter().map(|(i, t)| crate::pseudo::RULES[*i].label(*t)).collect::<Vec<_>>());
             let mods = mod_options_with(&defs, &it, Some(&sd));
             for m in &mods {
                 println!("  옵션 {} 「{}」 {}{}", m.0, m.1, m.3, if m.2 { " ✔기본 체크" } else { "" });
@@ -4025,6 +4050,7 @@ mod dir_tests {
         assert_eq!(l(0b0_1110), "원소");
         assert_eq!(l(0b1_1110), "원소+카");
         assert_eq!(l(0b0_0110), "화+냉");
+        assert_eq!(l(0b0_0001), "물리");
         let v = DpsView { q20: false, dps: [100.0, 0.0, 0.0, 50.0, 30.0], aps: 2.0 };
         assert_eq!(v.picked(0b0_1001), (150.0, 75.0));
         assert_eq!(v.picked(DMG_ALL), (180.0, 90.0));

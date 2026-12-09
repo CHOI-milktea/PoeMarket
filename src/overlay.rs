@@ -710,32 +710,42 @@ impl Overlay {
                     let (tw, th) = self.measure(dc, title, Font::Title, None);
                     let tr = rect(pad_x + 1, y, pad_x + 1 + tw, y + th);
                     items.push(Item { kind: Kind::Text { text: title.clone(), font: Font::Title, color: *color, wrap: false }, rect: tr });
-                    // 오른쪽: [고른 유형 ▾]  DPS 450 · 타격당 300 — 이름은 흐리게, 수는 기본색
+                    // 오른쪽: [고른 유형 ▾]  DPS 450 · 타격당 300 — 이름은 흐리게, 수는 기본색.
+                    // 유형을 고를 때마다 이름표·숫자 폭이 바뀌면 이름표(와 그 밑 고르기 창)가 좌우로 움직인다 →
+                    // 숫자 칸과 이름표 폭을 나올 수 있는 모든 조합 중 가장 넓은 것으로 고정한다
+                    let picks = || (1..=crate::search::DMG_ALL).filter(|p| p & crate::search::DMG_ALL == *p);
+                    let widest = |f: &dyn Fn(u8) -> String| picks().map(|p| self.measure(dc, &f(p), Font::Sm, None).0).max().unwrap_or(0);
+                    let slot_dps = widest(&|p| comma1(view.picked(p).0));
+                    let slot_hit = widest(&|p| comma1(view.picked(p).1));
                     let (dps, hit) = view.picked(pick);
                     let right = vec![
-                        Seg::Text("DPS ".into(), Font::Sm, DIM),
-                        Seg::Text(comma1(dps), Font::Sm, FG),
-                        Seg::Text("  ·  타격당 ".into(), Font::Sm, DIM),
-                        Seg::Text(comma1(hit), Font::Sm, FG),
+                        (Seg::Text("DPS ".into(), Font::Sm, DIM), 0),
+                        (Seg::Text(comma1(dps), Font::Sm, FG), slot_dps),
+                        (Seg::Text("  ·  타격당 ".into(), Font::Sm, DIM), 0),
+                        (Seg::Text(comma1(hit), Font::Sm, FG), slot_hit),
                     ];
                     let (mut placed, mut off) = (Vec::new(), 0);
-                    for sg in right.iter().rev() {
+                    for (sg, slot) in right.iter().rev() {
                         let Seg::Text(t, f, _) = sg else { continue };
                         let (w, h) = self.measure(dc, t, *f, None);
-                        off += w;
-                        placed.push(Placed { seg: sg.clone(), x: off, w, h, from_right: true, prep: None });
+                        // 칸 안에서 오른쪽 정렬
+                        placed.push(Placed { seg: sg.clone(), x: off + w, w, h, from_right: true, prep: None });
+                        off += w.max(*slot);
                     }
                     items.push(Item { kind: Kind::Band { even: false, box_lr: None, box_h: 0, segs: placed, plain: true, box_if: None }, rect: rect(1, y, 1, y + th) });
-                    // 이름표: 유형마다 게임 색, '+'·'모든'·'원소'는 기본색, 끝에 ▾
+                    // 이름표: 유형마다 게임 색, '+'·'모든'·'원소'는 기본색, 오른쪽 끝에 ▾ (폭은 가장 긴 조합 기준으로 고정)
+                    let label_w = |p: u8| crate::search::dps_pick_label(p).iter().map(|(t, _)| self.measure(dc, t, Font::Sm, None).0).sum::<i32>();
+                    let widest_label = picks().map(label_w).max().unwrap_or(0);
                     let mut chip = Vec::new();
                     let mut cx = 0;
-                    let label = crate::search::dps_pick_label(pick);
-                    let parts = label.iter().map(|(t, i)| (t.to_string(), i.map_or(FG, |i| DMG_COLORS[i]))).chain([(" ▾".to_string(), DIM)]);
-                    for (t, c) in parts {
-                        let (w, h) = self.measure(dc, &t, Font::Sm, None);
-                        chip.push(Placed { seg: Seg::Text(t, Font::Sm, c), x: cx, w, h, from_right: false, prep: None });
+                    for (t, i) in crate::search::dps_pick_label(pick) {
+                        let (w, h) = self.measure(dc, t, Font::Sm, None);
+                        chip.push(Placed { seg: Seg::Text(t.to_string(), Font::Sm, i.map_or(FG, |i| DMG_COLORS[i])), x: cx, w, h, from_right: false, prep: None });
                         cx += w;
                     }
+                    let (w, h) = self.measure(dc, " ▾", Font::Sm, None);
+                    chip.push(Placed { seg: Seg::Text(" ▾".into(), Font::Sm, DIM), x: widest_label, w, h, from_right: false, prep: None });
+                    let cx = widest_label + w;
                     let (cpad, gap) = (p(6.0), p(8.0));
                     let (cw, ch) = (cx + cpad * 2, one + p(4.0));
                     let ctop = y + (th - ch) / 2;
@@ -2571,6 +2581,26 @@ mod render_test {
                                 }
                                 unsafe { windows_sys::Win32::Graphics::Gdi::UpdateWindow(with(|o| o.pick_hwnd).unwrap()) };
                                 snap(format!("ui_{key}_{name}_dps_{sc}.bmp"));
+                                // 어떤 조합을 골라도 창·이름표·고르기 창 자리가 그대로여야 한다 (움직이면 고르기 창이 좌우로 튄다)
+                                let spot = || {
+                                    with(|o| {
+                                        let chip = o.items.iter().find(|it| matches!(it.kind, Kind::DpsChip { .. })).map(|it| (it.rect.left, it.rect.right));
+                                        (o.pos, o.size, chip, o.pick_pos)
+                                    })
+                                    .unwrap()
+                                };
+                                let (was, at) = (with(|o| o.dps_pick).flatten(), spot());
+                                for p in (1..=crate::search::DMG_ALL).filter(|p| p & crate::search::DMG_ALL == *p) {
+                                    with(|o| {
+                                        o.dps_pick = Some(p);
+                                        o.place(true);
+                                    });
+                                    assert_eq!(spot(), at, "{name}: 유형 {p:05b}을 고르면 자리가 바뀐다");
+                                }
+                                with(|o| {
+                                    o.dps_pick = was;
+                                    o.place(true);
+                                });
                                 if let Some((cx, cy)) = center_of(&chip) {
                                     with(|o| o.click(cx, cy));
                                 }
