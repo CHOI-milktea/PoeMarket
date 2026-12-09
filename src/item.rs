@@ -90,6 +90,10 @@ pub struct ParsedItem {
     /// 무기 수치 (DPS 계산용)
     pub phys: Option<(f64, f64)>,
     pub ele: Vec<(f64, f64)>,
+    /// ele와 같은 차례로, 그 범위가 어느 원소인지 (0 화염 · 1 냉기 · 2 번개). 문구에서 알 수 없으면 None —
+    /// POE2는 원소마다 줄이 따로라 알 수 있고, POE1은 '원소 피해: 10-20, 30-40' 한 줄이라 `dps_info`가
+    /// 옵션 줄('냉기 피해 10~20 추가')과 맞춰 본다
+    pub ele_kind: Vec<Option<u8>>,
     pub chaos: Option<(f64, f64)>,
     pub aps: Option<f64>,
     /// 방어 수치 (아이템에 적힌 그대로 — 지금 퀄리티 기준)
@@ -212,6 +216,12 @@ fn first_range(s: &str) -> Option<(f64, f64)> {
     None
 }
 
+/// 글에서 원소 알아보기: 꼬리표 '(fire)'·'(cold)'·'(lightning)' 또는 줄 이름 '화염 피해'… → 0 화염 · 1 냉기 · 2 번개
+fn element_of(s: &str) -> Option<u8> {
+    const NAMES: [[&str; 2]; 3] = [["fire", "화염"], ["cold", "냉기"], ["lightning", "번개"]];
+    NAMES.iter().position(|n| n.iter().any(|w| s.contains(w))).map(|i| i as u8)
+}
+
 /// 쉼표로 나뉜 여러 범위 ('1-2, 3-4')
 fn ranges(value: &str) -> Vec<(f64, f64)> {
     value.split(',').filter_map(first_range).collect()
@@ -324,6 +334,7 @@ pub fn parse_with(text: &str, game: Game, l: &Labels) -> Result<ParsedItem, Unsu
         prop_labels: BTreeSet::new(),
         phys: None,
         ele: Vec::new(),
+        ele_kind: Vec::new(),
         chaos: None,
         aps: None,
         armour: None,
@@ -588,8 +599,26 @@ pub fn parse_with(text: &str, game: Game, l: &Labels) -> Result<ParsedItem, Unsu
             let (label, value) = (label.trim(), value.trim());
             match label {
                 x if has(&l.phys, x) => item.phys = ranges(value).first().copied(),
-                x if has(&l.ele, x) => item.ele = ranges(value), // POE1: 한 줄에 모아서
-                x if has(&l.ele_each, x) => item.ele.extend(ranges(value)), // POE2: 속성마다
+                x if has(&l.ele, x) => {
+                    // POE1: 한 줄에 모아서
+                    item.ele.clear();
+                    item.ele_kind.clear();
+                    for part in value.split(',') {
+                        if let Some(r) = first_range(part) {
+                            item.ele.push(r);
+                            item.ele_kind.push(element_of(part));
+                        }
+                    }
+                }
+                x if has(&l.ele_each, x) => {
+                    // POE2: 속성마다 ('번개 피해: 1-34 (lightning)')
+                    for part in value.split(',') {
+                        if let Some(r) = first_range(part) {
+                            item.ele.push(r);
+                            item.ele_kind.push(element_of(part).or_else(|| element_of(x)));
+                        }
+                    }
+                }
                 x if has(&l.chaos, x) => item.chaos = ranges(value).first().copied(),
                 x if has(&l.aps, x) => {
                     if let Some(v) = first_number(value) {
@@ -670,6 +699,8 @@ pub struct DpsInfo {
     pub pdps: f64,
     pub edps: f64,
     pub cdps: f64,
+    /// 원소별 DPS (화염, 냉기, 번개) — 합은 edps
+    pub ele_each: [f64; 3],
     pub dps: f64,
     pub q20_pdps: Option<f64>,
     pub q20_dps: Option<f64>,
@@ -699,6 +730,54 @@ fn avg(r: (f64, f64)) -> f64 {
     (r.0 + r.1) / 2.0
 }
 
+/// 원소 피해 범위마다 원소 (0 화염 · 1 냉기 · 2 번개). 문구에 적혀 있으면 그대로(POE2), 없으면(POE1 '원소 피해: 10-20, 30-40')
+/// 무기의 로컬 옵션 '화염 피해 10~20 추가'를 원소마다 더한 범위와 맞춘다 (고정·제작 옵션이 겹쳐도 더하면 표시값과 같다).
+/// 그래도 못 맞춘 범위는 남은 원소 중 옵션이 있는 원소(숫자만 안 맞는 경우 — 다른 데서 더 붙었을 때)부터,
+/// 그다음 게임이 적는 차례(화염 → 냉기 → 번개)로 붙인다
+fn ele_kinds(item: &ParsedItem) -> Vec<u8> {
+    let mut sums: [Option<(f64, f64)>; 3] = [None; 3];
+    for line in item.sections.iter().flatten() {
+        let mut s = crate::search::strip_ranges(line.trim());
+        // 꼬리표 ' (crafted)'·' (implicit)' … 떼기
+        if let Some(open) = s.rfind(" (").filter(|&i| s.ends_with(')') && s[i + 2..s.len() - 1].bytes().all(|b| b.is_ascii_alphabetic())) {
+            s.truncate(open);
+        }
+        let Some(rest) = s.strip_suffix(" 추가") else { continue };
+        for (k, name) in ["화염 피해 ", "냉기 피해 ", "번개 피해 "].iter().enumerate() {
+            let Some(nums) = rest.strip_prefix(name) else { continue };
+            let Some((a, b)) = nums.split_once('~') else { continue };
+            if let (Ok(a), Ok(b)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
+                let (x, y) = sums[k].unwrap_or((0.0, 0.0));
+                sums[k] = Some((x + a, y + b));
+            }
+        }
+    }
+    let mut used = [false; 3];
+    let mut out: Vec<Option<u8>> = item.ele_kind.iter().copied().chain(std::iter::repeat(None)).take(item.ele.len()).collect();
+    for k in out.iter().flatten() {
+        used[*k as usize] = true;
+    }
+    // 옵션 합과 같은 범위
+    for (i, r) in item.ele.iter().enumerate() {
+        if out[i].is_none() {
+            if let Some(k) = (0..3).find(|&k| !used[k] && sums[k] == Some(*r)) {
+                out[i] = Some(k as u8);
+                used[k] = true;
+            }
+        }
+    }
+    // 남은 것: 옵션이 있는 원소 먼저, 그다음 게임 차례대로
+    out.into_iter()
+        .map(|k| {
+            k.unwrap_or_else(|| {
+                let k = (0..3).find(|&k| !used[k] && sums[k].is_some()).or_else(|| (0..3).find(|&k| !used[k])).unwrap_or(0);
+                used[k] = true;
+                k as u8
+            })
+        })
+        .collect()
+}
+
 /// 무기면 DPS를 계산한다. 무기가 아니면 None.
 pub fn dps_info(item: &ParsedItem) -> Option<DpsInfo> {
     let aps = item.aps.filter(|a| *a > 0.0)?;
@@ -708,7 +787,11 @@ pub fn dps_info(item: &ParsedItem) -> Option<DpsInfo> {
     let pdps = item.phys.map(avg).unwrap_or(0.0) * aps;
     let edps = item.ele.iter().copied().map(avg).sum::<f64>() * aps;
     let cdps = item.chaos.map(avg).unwrap_or(0.0) * aps;
-    let mut info = DpsInfo { pdps, edps, cdps, dps: pdps + edps + cdps, q20_pdps: None, q20_dps: None, aps };
+    let mut ele_each = [0.0; 3];
+    for (r, k) in item.ele.iter().zip(ele_kinds(item)) {
+        ele_each[k as usize] += avg(*r) * aps;
+    }
+    let mut info = DpsInfo { pdps, edps, cdps, ele_each, dps: pdps + edps + cdps, q20_pdps: None, q20_dps: None, aps };
     if pdps > 0.0 && item.quality < 20 && !item.corrupted {
         let q = pdps * 1.20 / (1.0 + item.quality as f64 / 100.0);
         info.q20_pdps = Some(q);

@@ -298,6 +298,48 @@ fn poe2_crossbow() {
     assert!((d.pdps - 59.675).abs() < 1e-9 && (d.edps - 27.125).abs() < 1e-9);
     assert!((d.q20_pdps.unwrap() - 71.61).abs() < 1e-9);
     assert!((d.hit() - (71.61 + 27.125) / 1.55).abs() < 1e-9);
+    // '(lightning)' 꼬리표 → 번개
+    assert_eq!(x.ele_kind, vec![Some(2)]);
+    assert!((d.ele_each[2] - 27.125).abs() < 1e-9 && d.ele_each[0] == 0.0);
+}
+
+/// POE1은 원소 피해가 한 줄 ('원소 피해: 10-20, 30-40')이라 옵션 줄('번개 피해 n~m 추가')과 맞춰 원소를 가린다
+#[test]
+fn poe1_element_split() {
+    let text = "아이템 종류: 활
+아이템 희귀도: 희귀
+시험
+가시 활
+--------
+물리 피해: 10-20
+원소 피해: 5-50 (augmented), 7-14 (augmented)
+초당 공격 횟수: 1.00
+--------
+아이템 레벨: 80
+--------
+{ 접두어 속성 부여 \"시험\" (등급: 1) }
+번개 피해 3(2-4)~50(45-55) 추가
+{ 접두어 속성 부여 \"시험\" (등급: 2) }
+냉기 피해 7(6-8)~12(11-13) 추가
+{ 제작 옵션 }
+냉기 피해 0~2 추가 (crafted)
+";
+    let it = p(text, Poe1);
+    assert_eq!(it.ele, vec![(5.0, 50.0), (7.0, 14.0)]);
+    assert_eq!(it.ele_kind, vec![None, None]);
+    let d = dps_info(&it).unwrap();
+    // 7-14는 냉기 옵션 7~12 + 제작 0~2와 맞는다 → 냉기. 5-50은 번개 옵션 3~50과 숫자가 안 맞지만(다른 데서 더 붙은 경우 등)
+    // 남은 원소 중 옵션이 있는 번개에 붙는다 (게임 차례로는 화염)
+    assert!((d.ele_each[1] - 10.5).abs() < 1e-9, "{:?}", d.ele_each);
+    assert!((d.ele_each[2] - 27.5).abs() < 1e-9 && d.ele_each[0] == 0.0, "{:?}", d.ele_each);
+    // 원소 옵션 줄이 하나도 없으면 게임 차례 (화염 → 냉기)
+    let bare = text.replace("번개 피해 3(2-4)~50(45-55) 추가", "").replace("냉기 피해 7(6-8)~12(11-13) 추가", "").replace("냉기 피해 0~2 추가 (crafted)", "");
+    let d = dps_info(&p(&bare, Poe1)).unwrap();
+    assert!((d.ele_each[0] - 27.5).abs() < 1e-9 && (d.ele_each[1] - 10.5).abs() < 1e-9, "{:?}", d.ele_each);
+    // 옵션과 꼭 맞으면 그 원소
+    let text2 = text.replace("번개 피해 3(2-4)~50(45-55) 추가", "번개 피해 5(2-6)~50(45-55) 추가");
+    let d = dps_info(&p(&text2, Poe1)).unwrap();
+    assert!((d.ele_each[2] - 27.5).abs() < 1e-9 && d.ele_each[0] == 0.0, "{:?}", d.ele_each);
 }
 
 #[test]

@@ -51,6 +51,8 @@ pub const ERROR: COLORREF = rgb(0xd06060);
 pub const FRACTURED: COLORREF = rgb(0xa29162); // 분열 속성 (인게임 표기색)
 pub const ENCHANT: COLORREF = rgb(0xb4b4ff); // 인챈트 (인게임 표기색)
 pub const UNIQUE: COLORREF = rgb(0xaf6025); // 고유 아이템 이름 (인게임 표기색)
+/// 피해 유형 이름 색 (인게임 표기색 — search::DMG_TYPES 차례: 물리, 화염, 냉기, 번개, 카오스)
+pub const DMG_COLORS: [COLORREF; 5] = [rgb(0xc8c8c8), rgb(0x960000), rgb(0x366492), rgb(0xffd700), rgb(0xd02090)];
 
 /// 아이템 창 제목 색: 고유는 고유 색, 나머지는 금색
 pub fn title_color(rarity: &str) -> COLORREF {
@@ -119,6 +121,8 @@ pub enum Action {
     RememberDir(String, crate::optdirs::TradeDir),
     /// 조건 칸의 수를 눌러 기준값을 바꿨다 → 기억 (기억 키, 현재 수치인가)
     RememberBase(String, bool),
+    /// 무기 DPS 보기에서 피해 유형을 바꿨다 → 기억 (게임 키, 고른 유형 비트)
+    RememberDps(String, u8),
     /// 시세 창 [◀ 이전 시간]/[다음 시간 ▶] — 거래가 있던 시간대를 최근부터 센 번호
     PriceHour(usize),
 }
@@ -132,6 +136,11 @@ enum Kind {
     /// nums: 방향별로 보여 줄 수 (↑, ↓) — 같은 계층 최소값 기준, nums_now: 현재 수치 기준
     Cond { key: String, nums: (String, String), nums_now: (String, String), toggle: (bool, bool), arrow_w: i32 },
     Divider,
+    /// 무기 DPS 보기의 피해 유형 이름표 ([물+번 ▾]) — 누르면 고르기 칸이 열리고 닫힌다.
+    /// segs의 x는 이름표 안쪽 왼쪽 끝부터. off: 창 내용 오른쪽 끝 ~ 이름표 오른쪽 끝 (창 너비가 정해진 뒤 자리를 잡는다)
+    DpsChip { segs: Vec<Placed>, off: i32 },
+    /// 피해 유형 고르기 창의 한 줄: 체크 + 유형 이름(게임 색) + 오른쪽에 그 유형 DPS (비트 = search::DMG_TYPES 번호)
+    DpsPick { bit: u8, text: String, color: COLORREF, num: String },
     /// wide: 창 오른쪽 끝까지 넓히고 글은 가운데. pad: 버튼 왼쪽 끝 ~ 글 시작
     Button { action: Option<Action>, text: String, wide: bool, pad: i32 },
     /// 띠 하나 (번갈아 배경 · 밝은 상자 · 조각들). 칸 rect는 띠 전체 (창 왼쪽~오른쪽 끝)
@@ -199,6 +208,9 @@ struct Group {
 #[derive(Clone)]
 pub enum Line {
     Text(String, Font, COLORREF),
+    /// 무기 옵션 창 맨 윗줄: 제목 + 오른쪽에 고른 피해 유형의 DPS·타격당 피해 (보기 전용).
+    /// pick: 처음 고른 유형 비트, key: 바꾸면 기억할 게임 키 (None이면 기억하지 않는다)
+    DpsTitle { title: String, color: COLORREF, view: crate::search::DpsView, pick: u8, key: Option<String> },
     /// 줄바꿈 너비(340px×배율)에서 접는 글
     Wrapped(String, Font, COLORREF),
     /// 위아래 여백을 더 둔 글 (가격 줄)
@@ -254,6 +266,17 @@ pub struct Overlay {
     size_prev: (i32, i32),
     /// 작은 글꼴 한 줄 높이 (체크박스 크기의 기준)
     check_line_h: i32,
+    /// 무기 DPS 보기: 지금 고른 피해 유형 비트 (창을 새로 열면 Line::DpsTitle의 pick으로), 고르기 칸이 열렸나, 기억할 게임 키
+    dps_pick: Option<u8>,
+    dps_open: bool,
+    dps_key: Option<String>,
+    /// 지금 보이는 무기의 DPS (고르기 창이 유형별 수를 적는다)
+    dps_view: Option<crate::search::DpsView>,
+    /// 피해 유형 고르기 창 (따로 뜨는 작은 창): 창, 칸, 크기, 화면 자리 (떠 있을 때만)
+    pick_hwnd: HWND,
+    pick_items: Vec<Item>,
+    pick_size: (i32, i32),
+    pick_pos: Option<(i32, i32)>,
     pos: Option<(i32, i32)>,
     anchor: (i32, i32),
     visible: bool,
@@ -516,6 +539,28 @@ impl Overlay {
             if hwnd.is_null() {
                 return false;
             }
+            // 피해 유형 고르기 창 — 같은 모양(항상 위, 활성화 안 함)으로 따로
+            let pick_class = wide("PoeMarketDpsPick");
+            let mut pc: WNDCLASSW = std::mem::zeroed();
+            pc.lpfnWndProc = Some(pick_wndproc);
+            pc.hInstance = hinst;
+            pc.lpszClassName = pick_class.as_ptr();
+            RegisterClassW(&pc);
+            let pick_hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                pick_class.as_ptr(),
+                wide("PoeMarket DPS").as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                null_mut(),
+                null_mut(),
+                hinst,
+                null(),
+            );
+            round_corners(pick_hwnd);
             let mut o = Overlay {
                 hwnd,
                 scale: scale.clamp(SCALE_MIN, SCALE_MAX),
@@ -526,6 +571,14 @@ impl Overlay {
                 dirs: HashMap::new(),
                 cond_mem: HashMap::new(),
                 bases: HashMap::new(),
+                dps_pick: None,
+                dps_open: false,
+                dps_key: None,
+                dps_view: None,
+                pick_hwnd,
+                pick_items: Vec::new(),
+                pick_size: (0, 0),
+                pick_pos: None,
                 groups: Vec::new(),
                 size: (0, 0),
                 size_prev: (0, 0),
@@ -650,6 +703,48 @@ impl Overlay {
         for line in &content {
             match line {
                 Line::Banded => bands = true,
+                Line::DpsTitle { title, color, view, pick, key } => {
+                    use crate::search::comma1;
+                    let pick = *self.dps_pick.get_or_insert(*pick);
+                    self.dps_key = key.clone();
+                    let (tw, th) = self.measure(dc, title, Font::Title, None);
+                    let tr = rect(pad_x + 1, y, pad_x + 1 + tw, y + th);
+                    items.push(Item { kind: Kind::Text { text: title.clone(), font: Font::Title, color: *color, wrap: false }, rect: tr });
+                    // 오른쪽: [고른 유형 ▾]  DPS 450 · 타격당 300 — 이름은 흐리게, 수는 기본색
+                    let (dps, hit) = view.picked(pick);
+                    let right = vec![
+                        Seg::Text("DPS ".into(), Font::Sm, DIM),
+                        Seg::Text(comma1(dps), Font::Sm, FG),
+                        Seg::Text("  ·  타격당 ".into(), Font::Sm, DIM),
+                        Seg::Text(comma1(hit), Font::Sm, FG),
+                    ];
+                    let (mut placed, mut off) = (Vec::new(), 0);
+                    for sg in right.iter().rev() {
+                        let Seg::Text(t, f, _) = sg else { continue };
+                        let (w, h) = self.measure(dc, t, *f, None);
+                        off += w;
+                        placed.push(Placed { seg: sg.clone(), x: off, w, h, from_right: true, prep: None });
+                    }
+                    items.push(Item { kind: Kind::Band { even: false, box_lr: None, box_h: 0, segs: placed, plain: true, box_if: None }, rect: rect(1, y, 1, y + th) });
+                    // 이름표: 유형마다 게임 색, '+'·'모든'·'원소'는 기본색, 끝에 ▾
+                    let mut chip = Vec::new();
+                    let mut cx = 0;
+                    let label = crate::search::dps_pick_label(pick);
+                    let parts = label.iter().map(|(t, i)| (t.to_string(), i.map_or(FG, |i| DMG_COLORS[i]))).chain([(" ▾".to_string(), DIM)]);
+                    for (t, c) in parts {
+                        let (w, h) = self.measure(dc, &t, Font::Sm, None);
+                        chip.push(Placed { seg: Seg::Text(t, Font::Sm, c), x: cx, w, h, from_right: false, prep: None });
+                        cx += w;
+                    }
+                    let (cpad, gap) = (p(6.0), p(8.0));
+                    let (cw, ch) = (cx + cpad * 2, one + p(4.0));
+                    let ctop = y + (th - ch) / 2;
+                    items.push(Item { kind: Kind::DpsChip { segs: chip, off: off + gap }, rect: rect(0, ctop, cw, ctop + ch) });
+                    max_r = max_r.max(tr.right + p(16.0) + cw + gap + off);
+                    y += th;
+                    // 유형별 DPS와 고르기는 이름표를 누르면 뜨는 작은 창에 (pick_show)
+                    self.dps_view = Some(view.clone());
+                }
                 Line::Text(t, f, c) | Line::Wrapped(t, f, c) | Line::Padded(t, f, c, _) => {
                     if bands {
                         band_i = 0; // 구역 이름 → 띠 번갈이를 새로
@@ -920,6 +1015,11 @@ impl Overlay {
                     it.rect.right = width - pad_x - 1; // 조건 칸은 오른쪽 끝에
                     it.rect.left = it.rect.right - cw;
                 }
+                Kind::DpsChip { off, .. } => {
+                    let cw = it.rect.right - it.rect.left;
+                    it.rect.right = width - pad_x - 1 - off; // 오른쪽 DPS 글 바로 왼쪽
+                    it.rect.left = it.rect.right - cw;
+                }
                 _ => {}
             }
         }
@@ -1016,12 +1116,86 @@ impl Overlay {
             self.visible = true;
             unsafe { SetTimer(self.hwnd, TIMER_WATCH, 150, None) };
         }
+        if self.dps_open {
+            self.pick_show(); // 이름표 자리가 바뀌었을 수 있다 + 본 창이 위로 올라와 덮었다
+        }
+    }
+
+    // ---------------- 피해 유형 고르기 창 ----------------
+
+    /// 이름표 바로 아래에 고르기 창을 띄운다 (이미 떠 있으면 자리·내용만 새로)
+    fn pick_show(&mut self) {
+        let (Some(view), Some((wx, wy))) = (self.dps_view.clone(), self.pos) else { return };
+        let Some(chip) = self.items.iter().find(|it| matches!(it.kind, Kind::DpsChip { .. })).map(|it| it.rect) else { return };
+        let m = self.margin();
+        let p = |v: f64| px(v * m, self.dpi);
+        let (pad_x, pad_y) = (p(10.0), p(7.0));
+        let one = self.check_line_h;
+        let bs = (one as f64 * 0.75).round() as i32;
+        let dc = unsafe { GetDC(self.pick_hwnd) };
+        let rows: Vec<(String, String)> = (0..5)
+            .map(|i| (crate::search::DMG_TYPES[i].0.to_string(), if view.dps[i] > 0.0 { crate::search::comma1(view.dps[i]) } else { "–".into() }))
+            .collect();
+        let name_w = rows.iter().map(|r| self.measure(dc, &r.0, Font::Sm, None).0).max().unwrap_or(0);
+        let num_w = rows.iter().map(|r| self.measure(dc, &r.1, Font::Sm, None).0).max().unwrap_or(0);
+        unsafe { ReleaseDC(self.pick_hwnd, dc) };
+        let row_w = bs + p(5.0) + name_w + p(18.0) + num_w;
+        let row_h = one + p(6.0);
+        let mut items = Vec::new();
+        let mut y = pad_y;
+        for (i, (name, num)) in rows.into_iter().enumerate() {
+            items.push(Item {
+                kind: Kind::DpsPick { bit: i as u8, text: name, color: DMG_COLORS[i], num },
+                rect: rect(pad_x, y, pad_x + row_w, y + row_h),
+            });
+            y += row_h;
+        }
+        let (w, h) = (row_w + pad_x * 2, y + pad_y);
+        self.pick_items = items;
+        self.pick_size = (w, h);
+        // 이름표 왼쪽 아래에 맞춰, 화면 밖이면 안으로 (아래가 모자라면 이름표 위로)
+        let (cx, cy) = (wx + chip.left, wy + chip.bottom + p(4.0));
+        let area = self.work_area(cx, cy);
+        let x = cx.min(area.right - w).max(area.left);
+        let y = if cy + h > area.bottom { wy + chip.top - p(4.0) - h } else { cy };
+        self.pick_pos = Some((x, y));
+        unsafe {
+            SetWindowPos(self.pick_hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            InvalidateRect(self.pick_hwnd, null(), 0);
+        }
+    }
+
+    fn pick_hide(&mut self) {
+        self.dps_open = false;
+        if self.pick_pos.take().is_some() {
+            unsafe { ShowWindow(self.pick_hwnd, SW_HIDE) };
+        }
+    }
+
+    /// 고르기 창 안을 눌렀다: 유형 켜고 끄기 (하나는 남긴다) → 본 창의 합계를 다시
+    fn pick_click(&mut self, x: i32, y: i32) {
+        let Some(bit) = self.pick_items.iter().find_map(|it| match it.kind {
+            Kind::DpsPick { bit, .. } if contains(&it.rect, x, y) => Some(bit),
+            _ => None,
+        }) else {
+            return;
+        };
+        let pick = self.dps_pick.unwrap_or(crate::search::DMG_ALL) ^ (1 << bit);
+        if pick == 0 {
+            return;
+        }
+        self.dps_pick = Some(pick);
+        if let Some(k) = &self.dps_key {
+            self.pending.push(Action::RememberDps(k.clone(), pick));
+        }
+        self.place(true); // 이름표 글·합계가 바뀐다 (고르기 창도 따라 다시)
     }
 
     pub fn hide(&mut self) {
         if self.modal {
             self.modal = false; // 리그 창이 닫힌다 → 막아 뒀던 조회를 다시 허용
         }
+        self.pick_hide();
         self.visible = false;
         self.pos = None;
         self.grace = None;
@@ -1042,6 +1216,9 @@ impl Overlay {
             self.entered = true; // 창 안까지 들어왔다 → 커서 자리 여유는 이제 불필요
         }
         let mut inside = pt.x >= x && pt.x <= x + w && pt.y >= y && pt.y <= y + h;
+        if let Some((px_, py_)) = self.pick_pos {
+            inside |= pt.x >= px_ && pt.x <= px_ + self.pick_size.0 && pt.y >= py_ && pt.y <= py_ + self.pick_size.1;
+        }
         if inside && self.entered {
             self.grace = None; // 새 내용 안으로 들어왔다 → 이전 영역은 불필요
         } else if !inside {
@@ -1078,6 +1255,10 @@ impl Overlay {
         self.cond_mem.clear();
         self.bases.clear();
         self.merc_groups.clear();
+        self.pick_hide();
+        self.dps_pick = None;
+        self.dps_key = None;
+        self.dps_view = None;
         self.place(keep_pos && self.visible);
     }
 
@@ -1300,7 +1481,7 @@ impl Overlay {
         &mut self,
         pos: (i32, i32),
         title: &str,
-        info_lines: &[String],
+        dps: Option<(crate::search::DpsView, u8, Option<String>)>,
         scope: &[(String, String, bool)],
         options: &[(String, String, bool)],
         radio: &[(String, String, bool)],
@@ -1308,10 +1489,12 @@ impl Overlay {
         merc_groups: &[(String, usize)],
         conds: &HashMap<String, crate::search::Cond>,
     ) {
-        let mut c = vec![Line::Text(title.into(), Font::Title, self.title_color), Line::Banded];
-        for l in info_lines {
-            c.push(Line::Text(l.clone(), Font::Sm, PRICE)); // 무기 DPS 등 참고 수치
-        }
+        // 무기면 맨 윗줄 오른쪽에 DPS (보기 전용)
+        let head = match dps {
+            Some((view, pick, key)) => Line::DpsTitle { title: title.into(), color: self.title_color, view, pick, key },
+            None => Line::Text(title.into(), Font::Title, self.title_color),
+        };
+        let mut c = vec![head, Line::Banded];
         if !scope.is_empty() {
             c.push(Line::Radio { entries: scope.to_vec(), required: false });
         }
@@ -1337,6 +1520,7 @@ impl Overlay {
                 "tagged" => ("기타 옵션", FG),
                 "unknown" => ("분류 못 한 옵션 (검색 안 함)", DIM),
                 "fractured" => ("아이템 옵션", FRACTURED),
+                "pseudo" => ("유사 옵션 (합계)", FG),
                 "flag" => ("아이템 표식", FG),
                 "merc_skill" => ("용병 스킬", FG),
                 "merc_support" => ("용병 스킬", CRITERIA), // 위 스킬에 붙은 보조
@@ -1409,6 +1593,21 @@ impl Overlay {
     }
 
     fn click(&mut self, x: i32, y: i32) {
+        // 무기 DPS 보기: 이름표 → 고르기 창 열고 닫기. 본 창의 다른 데를 누르면 닫는다
+        if self.items.iter().any(|it| contains(&it.rect, x, y) && matches!(it.kind, Kind::DpsChip { .. })) {
+            if self.dps_open {
+                self.pick_hide();
+            } else {
+                self.dps_open = true;
+                self.pick_show();
+            }
+            unsafe { InvalidateRect(self.hwnd, null(), 0) }; // 이름표 바탕색
+            return;
+        }
+        if self.dps_open {
+            self.pick_hide();
+            unsafe { InvalidateRect(self.hwnd, null(), 0) };
+        }
         // 조건 칸 (체크한 줄에만 보인다) — 화살표 쪽을 누르면 ↑ → ↓ → –, 수 쪽을 누르면 기준값
         if let Some((key, on_num, toggle)) = self.items.iter().find_map(|it| match &it.kind {
             Kind::Cond { key, toggle, arrow_w, .. } if contains(&it.rect, x, y) && self.checks.get(key).copied().unwrap_or(false) => {
@@ -1504,7 +1703,7 @@ impl Overlay {
                         let chosen = self.chosen();
                         Action::OpenQuery(chosen)
                     }
-                    a @ (Action::RememberDir(..) | Action::RememberBase(..)) => a, // 버튼에 달리지 않는다 (조건 칸에서만)
+                    a @ (Action::RememberDir(..) | Action::RememberBase(..) | Action::RememberDps(..)) => a, // 버튼에 달리지 않는다
                     a @ Action::PriceHour(_) => a, // 메인이 그 시간 시세를 내서 이 자리에 다시 띄운다
                 };
                 self.pending.push(action);
@@ -1538,7 +1737,15 @@ impl Overlay {
     }
 
     fn paint(&self, hdc: HDC) {
-        let (w, h) = self.size;
+        self.paint_items(hdc, &self.items, self.size);
+    }
+
+    fn pick_paint(&self, hdc: HDC) {
+        self.paint_items(hdc, &self.pick_items, self.pick_size);
+    }
+
+    fn paint_items(&self, hdc: HDC, items: &[Item], size: (i32, i32)) {
+        let (w, h) = size;
         unsafe {
             let mem = CreateCompatibleDC(hdc);
             let bmp = CreateCompatibleBitmap(hdc, w, h);
@@ -1574,7 +1781,7 @@ impl Overlay {
                     gdi_text(t, r, font, color, flags);
                 }
             };
-            for it in &self.items {
+            for it in items {
                 let r = &it.rect;
                 match &it.kind {
                     Kind::Text { text: t, font, color, wrap } => {
@@ -1609,6 +1816,36 @@ impl Overlay {
                         }
                     }
                     Kind::Icon(p) => crate::icons::draw(mem as _, p, r.left, r.top),
+                    Kind::DpsChip { segs, .. } => {
+                        let pp = |v: f64| px(v * self.margin(), self.dpi);
+                        let fill_c = if self.dps_open { LBOX_ODD } else { BOX };
+                        round_rect(mem, *r, pp(4.0) as f32, fill_c, Some((BOX_LINE, false)));
+                        let cy = (r.top + r.bottom) / 2;
+                        for pl in segs {
+                            let x = r.left + pp(6.0) + pl.x;
+                            let top = cy - pl.h / 2;
+                            if let Seg::Text(t, f, c) = &pl.seg {
+                                text(t, &rect(x, top, x + pl.w + 4, top + pl.h + 2), *f, *c, 0);
+                            }
+                        }
+                    }
+                    Kind::DpsPick { bit, text: t, color, num } => {
+                        let on = self.dps_pick.unwrap_or(crate::search::DMG_ALL) & (1 << bit) != 0;
+                        let line_h = self.check_line_h;
+                        let bs = (line_h as f64 * 0.75).round() as i32;
+                        let ty = r.top + (r.bottom - r.top - line_h) / 2; // 글 줄 위 끝 (칸 가운데)
+                        let by = ty + (line_h - bs) / 2 + 1;
+                        let b = rect(r.left, by, r.left + bs, by + bs);
+                        round_rect(mem, b, px(2.5 * self.margin(), self.dpi) as f32, BOX, Some((BOX_LINE, false)));
+                        if on {
+                            let (l, tp, s) = (b.left as f32, b.top as f32, bs as f32);
+                            let pts = [(l + s * 0.24, tp + s * 0.52), (l + s * 0.43, tp + s * 0.70), (l + s * 0.78, tp + s * 0.30)];
+                            smooth_lines(mem, &pts, FG, (s / 5.5).max(2.0));
+                        }
+                        let tr = rect(r.left + bs + px(5.0 * self.margin(), self.dpi), ty, r.right, ty + line_h + 2);
+                        text(t, &tr, Font::Sm, *color, 0);
+                        text(num, &tr, Font::Sm, if num == "–" { DIM } else { FG }, DT_RIGHT);
+                    }
                     Kind::Divider => fill(&rect(r.left, r.top, r.right, r.top + 1), DIVIDER),
                     Kind::Check { key, text: t, color } => {
                         let on = self.checks.get(key).copied().unwrap_or(false);
@@ -1741,6 +1978,43 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         // 아무것도 지정하지 않으면 Windows가 남겨 둔 아무 커서(대기 동그라미 등)가 나오고,
         // 화살표로 지정하면 결과 창 위에서만 바탕화면 커서가 튀어나와 어색하다.
         // 게임이 커서를 숨기고 직접 그리는 경우엔 따라 할 수 없어 기본 화살표.
+        WM_SETCURSOR if (lparam & 0xFFFF) as u32 == HTCLIENT => {
+            let c = GAME_CURSOR.load(Ordering::Relaxed);
+            SetCursor(if c.is_null() { LoadCursorW(null_mut(), IDC_ARROW) } else { c });
+            return 1;
+        }
+        WM_MOUSEMOVE => return 0,
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// 피해 유형 고르기 창: 그리기·누르기만 (커서가 나갔는지는 본 창의 watch가 함께 본다)
+unsafe extern "system" fn pick_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+        WM_ERASEBKGND => return 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            with(|o| o.pick_paint(hdc));
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = ((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32);
+            let has = with(|o| {
+                o.pick_click(x, y);
+                !o.pending.is_empty()
+            })
+            .unwrap_or(false);
+            if has {
+                if let Some(main) = crate::main_window() {
+                    PostMessageW(main, WM_APP_UI, 0, 0);
+                }
+            }
+            return 0;
+        }
         WM_SETCURSOR if (lparam & 0xFFFF) as u32 == HTCLIENT => {
             let c = GAME_CURSOR.load(Ordering::Relaxed);
             SetCursor(if c.is_null() { LoadCursorW(null_mut(), IDC_ARROW) } else { c });
@@ -2282,10 +2556,31 @@ mod render_test {
                                 continue;
                             }
                             snap(format!("ui_{key}_{name}_{sc}.bmp")); // 처음 열린 그대로
+                            // 무기: DPS 이름표를 눌러 고르기 칸을 열고 화염·냉기를 끈 모습 → 다시 눌러 닫는다
+                            let chip = |k: &Kind, _: &Overlay| matches!(k, Kind::DpsChip { .. });
+                            if let Some((cx, cy)) = center_of(&chip) {
+                                with(|o| o.click(cx, cy));
+                                for bit in [1u8, 2] {
+                                    let at = with(|o| {
+                                        o.pick_items.iter().find(|x| matches!(x.kind, Kind::DpsPick { bit: b, .. } if b == bit)).map(|x| ((x.rect.left + x.rect.right) / 2, (x.rect.top + x.rect.bottom) / 2))
+                                    })
+                                    .flatten();
+                                    if let Some((px_, py_)) = at {
+                                        with(|o| o.pick_click(px_, py_));
+                                    }
+                                }
+                                unsafe { windows_sys::Win32::Graphics::Gdi::UpdateWindow(with(|o| o.pick_hwnd).unwrap()) };
+                                snap(format!("ui_{key}_{name}_dps_{sc}.bmp"));
+                                if let Some((cx, cy)) = center_of(&chip) {
+                                    with(|o| o.click(cx, cy));
+                                }
+                            }
                             // 사람이 하듯 아이템 옵션을 하나씩 클릭해 고른다 (체크한 줄에 값 조건 ↑↓가 생긴다).
                             // 고를 때마다 다시 배치될 수 있어 자리는 매번 새로 찾는다
+                            // 기본 아이템(투구·장갑)은 README 검색 사진이라 보통 옵션만, UI_ITEMS 아이템은 유사 옵션 줄까지
+                            let with_pseudo = name != "helm" && name != "gloves";
                             let unchecked_mod = |k: &Kind, o: &Overlay| {
-                                matches!(k, Kind::Check { key, .. } if key.starts_with("mod:") && !o.checks.get(key).copied().unwrap_or(false))
+                                matches!(k, Kind::Check { key, .. } if (key.starts_with("mod:") || with_pseudo && key.starts_with("pseudo:")) && !o.checks.get(key).copied().unwrap_or(false))
                             };
                             for _ in 0..20 {
                                 let Some((mx, my)) = center_of(&unchecked_mod) else { break };
@@ -2441,7 +2736,7 @@ mod render_test {
         .into_iter()
         .collect();
         let hwnd = with(|o| {
-            o.show_options((300, 200), "죄인 삼각모", &[], &scope, &options, &[], &mods, &[], &conds);
+            o.show_options((300, 200), "죄인 삼각모", None, &scope, &options, &[], &mods, &[], &conds);
             // 선택 줄마다 띠 (범위 1 + 옵션 2 + 고정 1 + 아이템 옵션 6 + 표식 1)
             assert_eq!(o.items.iter().filter(|it| matches!(it.kind, Kind::Band { plain: false, .. })).count(), 11);
             // 범위 선택지마다 상자 하나 (켜진 것만 그린다)
@@ -2595,7 +2890,7 @@ mod render_test {
                 }))
             .collect();
             o.set_title_color(title_color("고유")); // 깊은 심연은 고유 투구
-            o.show_options((100, 100), "깊은 심연", &[], &[], &[], &[], &mods, &[], &conds);
+            o.show_options((100, 100), "깊은 심연", None, &[], &[], &[], &mods, &[], &conds);
             o.hide();
             let shot = |o: &Overlay, name: &str| save_bmp(o, &std::path::Path::new(&dir).join(name));
             shot(o, "cond_default.bmp");

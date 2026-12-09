@@ -26,6 +26,7 @@ mod icons;
 mod item;
 mod labels;
 mod optdirs;
+mod pseudo;
 mod mouse;
 mod net;
 mod overlay;
@@ -389,7 +390,12 @@ fn show_answer(it: Box<item::ParsedItem>, answer: engine::Answer, pos: (i32, i32
             }
             opts.extend(search::defence_options(&it)); // 방어구: 방어도·회피·에너지 보호막 (20퀄 기준)
             let title = search::options_title(d, &it);
-            let info = search::dps_lines(&it);
+            // 무기 DPS 보기: 고른 피해 유형은 게임마다 기억 (보기 전용이라 고유 무기도 같이 — 검색 조건과는 따로다)
+            let dps = search::dps_view(&it).map(|v| {
+                let key = defs::game_key(it.game);
+                let saved = with(|s| s.cfg.f64(&format!("dps_types_{key}"))).unwrap_or(0.0) as u8 & search::DMG_ALL;
+                (v, if saved == 0 { search::DMG_ALL } else { saved }, Some(key.to_string()))
+            });
             let radio = search::dps_options(&it);
             let mods = search::mod_options(d, &it);
             let conds = search::mod_conditions(d, &it);
@@ -398,7 +404,7 @@ fn show_answer(it: Box<item::ParsedItem>, answer: engine::Answer, pos: (i32, i32
                 log!("  분류 못 한 옵션 줄 (검색 안 함): {unknown:?}");
             }
             let merc = search::merc_group_keys(&it);
-            overlay::with(|o| o.show_options(pos, &title, &info, &scope, &opts, &radio, &mods, &merc, &conds));
+            overlay::with(|o| o.show_options(pos, &title, dps, &scope, &opts, &radio, &mods, &merc, &conds));
             with(|s| s.current = Some(it));
         }
     }
@@ -472,6 +478,10 @@ fn on_ui(main: HWND) {
             overlay::Action::RememberDir(key, d) => {
                 optdirs::set_user(&key, d);
                 log!("옵션 방향 기억: {key} → {}", d.code());
+            }
+            overlay::Action::RememberDps(key, pick) => {
+                with(|s| s.cfg.set(&format!("dps_types_{key}"), serde_json::json!(pick)));
+                log!("DPS 보기 피해 유형 기억: {key} → {}", search::dps_pick_label(pick).iter().map(|p| p.0).collect::<String>());
             }
             overlay::Action::RememberBase(key, now) => {
                 optdirs::set_base(&key, now);

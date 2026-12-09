@@ -94,6 +94,12 @@ impl ClientData {
     }
 }
 
+/// 캐시 파일 그대로 (게임 폴더·ggpk를 보지 않는다 — 패치 전후 비교 시험용)
+#[cfg(test)]
+pub fn read_cached(cache: &Cache, game: Game) -> Option<ClientData> {
+    read_entry(cache, game).and_then(ClientData::from_entry)
+}
+
 fn read_entry(cache: &Cache, game: Game) -> Option<Entry> {
     let bytes = std::fs::read(cache.path(&file_name(game))).ok()?;
     serde_json::from_slice(&bytes).ok()
@@ -678,6 +684,62 @@ pub(crate) fn table_pairs(ggpk: &Path, game: Game, name: &str) -> R<Vec<(String,
     let mut r = Reader::open(ggpk, &p)?;
     let dat = r.first(&p)?.ok_or("표가 색인에 없음")?;
     parse_two_strings(&dat, |s| s.chars().all(|c| c.is_ascii_graphic() || c == ' '))
+}
+
+/// 베이스 한글 이름 → (아이템 종류 한글 이름, 종류 id) — 모든 아이템 검색 점검 시험용.
+/// BaseItemTypes의 둘째 칸(8바이트째)이 ItemClasses 줄 번호다 (커뮤니티 표 정의). 표 구조가 바뀌었으면 오류
+#[cfg(test)]
+pub(crate) fn base_classes(ggpk: &Path, game: Game) -> R<HashMap<String, (String, String)>> {
+    let bases_p: Vec<String> = table_dirs(game).iter().map(|d| format!("{d}baseitemtypes.datc64")).collect();
+    let classes_p: Vec<String> = table_dirs(game).iter().map(|d| format!("{d}itemclasses.datc64")).collect();
+    let mut all = bases_p.clone();
+    all.extend(classes_p.iter().cloned());
+    let mut r = Reader::open(ggpk, &all)?;
+    let bases = r.first(&bases_p)?.ok_or("베이스 표가 색인에 없음")?;
+    let classes = r.first(&classes_p)?.ok_or("아이템 종류 표가 색인에 없음")?;
+    // 표 모양: 줄 수, 줄 너비, 가변 영역
+    let layout = |dat: &[u8]| -> R<(usize, usize, usize)> {
+        let rows = u32_at(dat, 0)? as usize;
+        let magic = (4..dat.len().saturating_sub(8)).find(|&p| (p - 4) % rows.max(1) == 0 && dat[p..p + 8] == [0xBB; 8]).ok_or("가변 영역 표시가 없음")?;
+        Ok((rows, (magic - 4) / rows.max(1), magic))
+    };
+    let string_at = |dat: &[u8], (_, width, magic): (usize, usize, usize), row: usize, col: usize| -> Option<String> {
+        let p = u64_at(dat, 4 + row * width + col).ok()? as usize;
+        let var = &dat[magic..];
+        if p < 8 || p >= var.len() {
+            return None;
+        }
+        utf16z(var, p)
+    };
+    // 한글이 가장 다양하게 나오는 칸 = 이름 칸
+    let name_col = |dat: &[u8], l: (usize, usize, usize)| -> usize {
+        let sample: Vec<usize> = (0..l.0).step_by((l.0 / 400).max(1)).collect();
+        (8..l.1.saturating_sub(7).min(160))
+            .max_by_key(|&c| {
+                let d: std::collections::HashSet<String> = sample.iter().filter_map(|&r| string_at(dat, l, r, c)).filter(|s| has_hangul(s)).collect();
+                (d.len(), std::cmp::Reverse(c))
+            })
+            .unwrap_or(8)
+    };
+    let (bl, cl) = (layout(&bases)?, layout(&classes)?);
+    let cname = name_col(&classes, cl);
+    let class_rows: Vec<(String, String)> =
+        (0..cl.0).map(|r| (string_at(&classes, cl, r, 0).unwrap_or_default(), string_at(&classes, cl, r, cname).unwrap_or_default())).collect();
+    // 종류 칸 확인: 거의 모든 줄이 종류 줄 수보다 작은 번호여야 한다
+    let key_at = |row: usize| u64_at(&bases, 4 + row * bl.1 + 8).ok();
+    let valid = (0..bl.0).filter(|&r| key_at(r).is_some_and(|k| (k as usize) < cl.0)).count();
+    if valid * 100 < bl.0 * 95 {
+        return Err(format!("베이스 표의 종류 칸이 맞지 않음 ({valid}/{}) — 표 구조가 바뀜", bl.0).into());
+    }
+    let bname = name_col(&bases, bl);
+    let mut out = HashMap::new();
+    for row in 0..bl.0 {
+        let (Some(name), Some(k)) = (string_at(&bases, bl, row, bname), key_at(row)) else { continue };
+        if let (false, Some((id, ko))) = (name.is_empty(), class_rows.get(k as usize)) {
+            out.entry(name).or_insert((ko.clone(), id.clone()));
+        }
+    }
+    Ok(out)
 }
 
 // ---------------- datc64 표 ----------------
