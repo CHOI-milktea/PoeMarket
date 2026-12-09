@@ -108,6 +108,7 @@ pub fn check(main: HWND, manual: bool) {
     }
     let main = main as isize;
     std::thread::spawn(move || {
+        crate::util::background_priority();
         run(main as HWND, manual);
         BUSY.store(false, Ordering::SeqCst);
     });

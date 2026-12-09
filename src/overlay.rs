@@ -1118,8 +1118,11 @@ impl Overlay {
         self.pos = Some((x, y));
         self.size_prev = self.size;
         self.entered = false;
+        // 고르기 창이 떠 있으면 본 창은 그 바로 아래 순서로 — 맨 위로 올리면 본 창이 고르기 창을 잠깐 덮었다가
+        // 고르기 창이 다시 올라오며 깜빡인다 (유형을 누를 때마다)
+        let after = if self.dps_open && self.pick_pos.is_some() { self.pick_hwnd } else { HWND_TOPMOST };
         unsafe {
-            SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            SetWindowPos(self.hwnd, after, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             InvalidateRect(self.hwnd, null(), 0);
         }
         if !self.visible {
@@ -1127,7 +1130,7 @@ impl Overlay {
             unsafe { SetTimer(self.hwnd, TIMER_WATCH, 150, None) };
         }
         if self.dps_open {
-            self.pick_show(); // 이름표 자리가 바뀌었을 수 있다 + 본 창이 위로 올라와 덮었다
+            self.pick_show(); // 이름표 자리·합계가 바뀌었을 수 있다 (처음 열 때는 본 창 위로 올린다)
         }
     }
 

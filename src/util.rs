@@ -119,3 +119,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// 스레드 우선순위. 마우스 후크가 걸려 있는 동안엔 PC 전체의 마우스 움직임이 메인 스레드의 후크 응답을 기다린다 —
+/// 새 버전 첫 실행·게임 감지 때 시세·정의 준비와 백신 검사가 몰려 CPU가 바쁘면 그 응답이 밀려 마우스가 버벅였다
+/// (2026-12-09 업데이트 때). 메인 스레드는 가벼운 메시지 처리만 하니 높여 두고, 기다리는 사람이 없는 배경 준비는 낮춘다.
+/// 조회·검색 스레드는 보통 그대로 (게임과 CPU를 다투다 결과가 늦게 뜨지 않게)
+pub fn main_thread_priority() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+}
+
+/// 배경 준비 스레드 (시세·정의 준비, 품목 그림 꺼내기, 업데이트 받기) — main_thread_priority 참고
+pub fn background_priority() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+}

@@ -649,6 +649,7 @@ fn main() {
     if !single_instance() {
         return;
     }
+    util::main_thread_priority(); // 마우스 후크 응답이 밀리지 않게 (util 참고)
     let cfg = Config::load();
     let eng = engine::Engine::new(&cfg, app_dir().clone(), true);
     eng.start();

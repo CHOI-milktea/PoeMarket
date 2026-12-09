@@ -186,6 +186,7 @@ pub fn setup(game: Game, defs: &Defs, ggpk: Option<&Path>) {
     }
     let ggpk = ggpk.to_path_buf();
     std::thread::spawn(move || {
+        crate::util::background_priority();
         extract(game, &ggpk, &missing);
         busy(game).store(false, Ordering::Release);
     });

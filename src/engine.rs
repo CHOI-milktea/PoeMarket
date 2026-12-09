@@ -206,7 +206,10 @@ impl Engine {
 
     pub fn start(self: &Arc<Engine>) {
         let me = self.clone();
-        let _ = std::thread::Builder::new().name("warm".into()).spawn(move || me.run());
+        let _ = std::thread::Builder::new().name("warm".into()).spawn(move || {
+            crate::util::background_priority();
+            me.run()
+        });
     }
 
     /// 다음 확인 시각까지. 인게임 집계는 한 시간에 한 번만 나오므로 정시 3분과 33분에만.
