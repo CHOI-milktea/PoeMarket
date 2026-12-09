@@ -2556,11 +2556,11 @@ mod render_test {
                                 continue;
                             }
                             snap(format!("ui_{key}_{name}_{sc}.bmp")); // 처음 열린 그대로
-                            // 무기: DPS 이름표를 눌러 고르기 칸을 열고 화염·냉기를 끈 모습 → 다시 눌러 닫는다
+                            // 무기: DPS 이름표를 눌러 고르기 칸을 열고 물리·카오스를 끈 모습(이름표가 '원소'로 줄어든다) → 다시 눌러 닫는다
                             let chip = |k: &Kind, _: &Overlay| matches!(k, Kind::DpsChip { .. });
                             if let Some((cx, cy)) = center_of(&chip) {
                                 with(|o| o.click(cx, cy));
-                                for bit in [1u8, 2] {
+                                for bit in [0u8, 4] {
                                     let at = with(|o| {
                                         o.pick_items.iter().find(|x| matches!(x.kind, Kind::DpsPick { bit: b, .. } if b == bit)).map(|x| ((x.rect.left + x.rect.right) / 2, (x.rect.top + x.rect.bottom) / 2))
                                     })
