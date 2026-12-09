@@ -586,7 +586,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             check(hwnd);
         }
         WM_APP_UPDATED => {
+            let lag = mouse::take_max_lag();
             mouse::stop(); // 끝내는 동안(알림 아이콘 빼기 등) 마우스가 밀리지 않게 먼저 푼다
+            log!("업데이트 마침: 마우스 후크 풂 (그때까지 후크 최대 지연 {lag} ms) → 새 버전을 띄웁니다");
             if update::restart() {
                 log!("새 버전으로 다시 시작합니다");
                 DestroyWindow(hwnd);
@@ -604,8 +606,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             DestroyWindow(hwnd);
         }
         WM_DESTROY => {
+            let lag = mouse::take_max_lag();
             mouse::stop(); // 알림 아이콘 빼기(탐색기를 기다린다)보다 먼저
+            if lag >= 50 {
+                log!("마우스 후크 응답이 늦었습니다: 최대 {lag} ms (종료 직전)");
+            }
             tray::remove(hwnd);
+            log!("알림 아이콘을 뺐습니다");
             PostQuitMessage(0);
         }
         m if ids.is_some_and(|i| m == i.shell) => on_shell(hwnd, wparam, lparam),
@@ -646,9 +653,15 @@ fn create_main_window() -> HWND {
 }
 
 fn main() {
-    util::log_init();
-    // 업데이트로 띄워졌으면 옛 프로세스가 끝나길 기다린다 (중복 실행 방지보다 먼저)
+    // 업데이트로 띄워졌으면 옛 프로세스가 끝나길 기다린다 (중복 실행 방지보다 먼저, 로그도 그 뒤에 연다 —
+    // 옛 프로세스가 쓰던 로그를 poemarket.prev.log로 남긴다)
+    let t_start = Instant::now();
     let updated = update::after_start();
+    let waited = t_start.elapsed();
+    util::log_init();
+    if updated {
+        log!("업데이트로 시작: 옛 프로세스가 끝나길 {} ms 기다림 (옛 로그: poemarket.prev.log)", waited.as_millis());
+    }
     std::panic::set_hook(Box::new(|info| {
         let text = format!("{info}");
         log!("오류: {text}");
@@ -744,6 +757,7 @@ fn main() {
         log!("업데이트 확인: 꺼 둠 (config.json update_check) — 알림 영역 메뉴로는 확인할 수 있습니다");
     }
     check(main); // 이미 게임이 켜져 있으면 여기서 후크를 건다 (위 알림을 다 띄운 뒤, 메시지 처리 바로 앞)
+    log!("메시지 처리 시작 (시작부터 {} ms)", t_start.elapsed().as_millis());
 
     unsafe {
         let mut msg: MSG = std::mem::zeroed();

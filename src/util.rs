@@ -65,17 +65,30 @@ pub fn log_path() -> PathBuf {
 
 static LOG: Mutex<Option<File>> = Mutex::new(None);
 
-/// 로그 파일을 새로 연다 (실행할 때마다 덮어쓴다).
+/// 로그 파일을 새로 연다. 지난 실행의 로그는 poemarket.prev.log로 하나 남긴다 — 업데이트 때 꺼진 쪽(옛 버전)의
+/// 기록을 보려고 (2026-12-09). 업데이트면 옛 프로세스가 끝난 뒤에 불러야 한다 (쓰는 중인 파일은 옮길 수 없다)
 pub fn log_init() {
-    if let Ok(f) = File::create(log_path()) {
+    let path = log_path();
+    let _ = std::fs::rename(&path, app_dir().join("poemarket.prev.log"));
+    if let Ok(f) = File::create(path) {
         *LOG.lock().unwrap() = Some(f);
     }
 }
 
+/// 줄마다 시각(시:분:초.밀리초)을 붙인다 — 단계마다 몇 ms 걸렸는지 보이게
 pub fn log_line(text: &str) {
+    let t = unsafe {
+        let mut st = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st);
+        st
+    };
     if let Ok(mut guard) = LOG.lock() {
         if let Some(f) = guard.as_mut() {
-            let _ = writeln!(f, "{text}");
+            let stamp = format!("{:02}:{:02}:{:02}.{:03}", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+            for (i, line) in text.lines().enumerate() {
+                // 여러 줄이면 둘째 줄부터는 시각 자리를 비워 둔다
+                let _ = writeln!(f, "{} {line}", if i == 0 { stamp.as_str() } else { "            " });
+            }
             let _ = f.flush();
         }
     }
