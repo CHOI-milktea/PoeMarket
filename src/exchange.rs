@@ -580,8 +580,9 @@ impl Prices {
 pub enum Early {
     /// 검색 정의 (디스크에서 읽었거나 새로 받았다) — 장비 검색은 이것만 있으면 된다
     Defs(Arc<Defs>),
-    /// 덜 받은 시세 (complete=false)
-    Prices(Prices),
+    /// 덜 받은 시세 (complete=false). 둘째 것은 다시 내놓은 까닭 — None이면 디스크로 처음 띄운 것,
+    /// Some이면 받는 중에 새로 들어온 것 ('poe.ninja 새로 받음, 교환소 최신 집계' …)
+    Prices(Prices, Option<String>),
 }
 
 pub struct Warm {
@@ -681,7 +682,7 @@ impl Warm {
         if !ninja_fresh {
             self.ninja_from_disk(cache);
         }
-        self.publish_partial(&mut early);
+        self.publish_partial(&mut early, None);
         // ② 세 갈래 동시에
         let (game, league) = (self.game, self.league.clone());
         let saved_types = self.ninja_types.clone();
@@ -696,8 +697,11 @@ impl Warm {
                     (saved, lines, complete)
                 })
             });
-            // 교환소 집계: 최신 먼저
-            let mut changed = self.fetch_newest(http, cache);
+            // 교환소 집계: 최신 먼저. 새로 들어온 것은 까닭(why)으로 모아 중간 결과와 함께 내놓는다
+            let mut why: Vec<String> = Vec::new();
+            if self.fetch_newest(http, cache) {
+                why.push("교환소 최신 집계".into());
+            }
             for round in 0..2 {
                 // 끝난 갈래는 받아 넣는다 (두 번째 바퀴에서는 끝날 때까지 기다린다)
                 if defs_lane.as_ref().is_some_and(|h| round == 1 || h.is_finished()) {
@@ -708,7 +712,7 @@ impl Warm {
                         }
                         self.defs = Some(d.clone());
                         early(Early::Defs(d));
-                        changed = true;
+                        why.push("검색 정의 새로 받음".into());
                     }
                 }
                 if ninja_lane.as_ref().is_some_and(|h| round == 1 || h.is_finished()) {
@@ -716,18 +720,22 @@ impl Warm {
                         if saved.is_some() {
                             self.ninja_types = saved;
                         }
-                        changed |= self.apply_ninja(cache, lines, complete);
+                        if self.apply_ninja(cache, lines, complete) {
+                            why.push("poe.ninja 새로 받음".into());
+                        }
                     }
                 }
-                if changed {
-                    self.publish_partial(&mut early);
-                    changed = false;
+                if !why.is_empty() {
+                    self.publish_partial(&mut early, Some(std::mem::take(&mut why).join(", ")));
                 }
                 if round == 0 {
                     // 나머지 시간대 (요청 제한을 지키며 8개씩)
                     let before = self.window().len();
                     self.refresh_hours(Some(http), cache);
-                    changed = self.window().len() != before;
+                    let after = self.window().len();
+                    if after != before {
+                        why.push(format!("교환소 시간대 {}개 더", after.saturating_sub(before)));
+                    }
                 }
             }
         });
@@ -1049,13 +1057,13 @@ impl Warm {
     }
 
     /// 중간 결과를 만들어 내놓는다 (내놓을 게 없으면 그냥 둔다)
-    fn publish_partial(&self, early: &mut impl FnMut(Early)) {
+    fn publish_partial(&self, early: &mut impl FnMut(Early), why: Option<String>) {
         let Some(defs) = self.defs.clone() else { return }; // 정의가 없으면 아직 아무것도 못 그린다
         let window = self.window();
         if window.is_empty() && self.ninja.is_empty() {
             return;
         }
-        early(Early::Prices(self.build(defs, window)));
+        early(Early::Prices(self.build(defs, window), why));
     }
 
     /// 기한 안의 poe.ninja가 (메모리나 디스크에) 있으면 true — 새로 받을 필요 없다

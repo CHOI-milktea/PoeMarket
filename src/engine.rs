@@ -269,13 +269,18 @@ impl Engine {
                                     t0.elapsed().as_secs_f64()
                                 );
                             }
-                            Early::Prices(p) => {
+                            Early::Prices(p, why) => {
                                 let mut map = self.prices.lock().unwrap();
                                 if map.get(&g).is_some_and(|old| old.complete) {
                                     return;
                                 }
+                                // 처음은 디스크에 있던 것으로 먼저 띄우고, 받는 중에 새로 들어오면 중간 갱신
+                                let head = match &why {
+                                    None => "시세 먼저 띄움 (디스크)".to_string(),
+                                    Some(w) => format!("시세 중간 갱신 ({w})"),
+                                };
                                 crate::log!(
-                                    "시세 먼저 띄움: {} — 집계 {}시간 · poe.ninja {} ({:.1}초)",
+                                    "{head}: {} — 집계 {}시간 · poe.ninja {} ({:.1}초)",
                                     g.label(),
                                     p.window.len(),
                                     if p.has_ninja() { "있음" } else { "없음" },
@@ -716,9 +721,10 @@ mod tests {
         println!("정의 새로 받아야 함: {}", crate::defs::needs_refresh(&cache, Game::Poe1, Some(&w.league)));
         let p = w.refresh_staged(Some(&http), &cache, |e| match e {
             Early::Defs(_) => println!("{:>5.1}초 검색 정의 내놓음", t0.elapsed().as_secs_f64()),
-            Early::Prices(p) => println!(
-                "{:>5.1}초 중간 결과: 집계 {}시간 · poe.ninja {} · 신성한 오브 {}",
+            Early::Prices(p, why) => println!(
+                "{:>5.1}초 중간 결과 ({}): 집계 {}시간 · poe.ninja {} · 신성한 오브 {}",
                 t0.elapsed().as_secs_f64(),
+                why.as_deref().unwrap_or("디스크"),
                 p.window.len(),
                 if p.has_ninja() { "있음" } else { "없음" },
                 p.market_rate("신성한 오브").is_some() || p.ingame_rate("신성한 오브").is_some()
