@@ -1,6 +1,6 @@
 [package]
 name = "poe_market"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
 description = "Path of Exile 1·2 한글 클라이언트용 시세 확인 오버레이"
 license = "MIT"
