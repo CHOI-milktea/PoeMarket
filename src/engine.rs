@@ -76,7 +76,8 @@ struct Wanted {
 
 pub struct Engine {
     http: Option<Http>,
-    search_cfg: SearchConfig,
+    /// 설정 창에서 바꾸면 바로 바뀐다 (set_search_cfg)
+    search_cfg: Mutex<SearchConfig>,
     cache: Cache,
     leagues: Mutex<HashMap<Game, String>>, // 설정값 또는 자동 선택된 리그
     league_lists: Mutex<HashMap<Game, Vec<(String, String)>>>, // 고를 수 있는 리그 (한 번만 받는다)
@@ -106,21 +107,9 @@ impl Engine {
                 leagues.insert(g, l);
             }
         }
-        // 숫자 설정: 없거나 0 이하면 기본값
-        let num = |k: &str, d: usize| match cfg.f64(k) {
-            v if v >= 1.0 => v as usize,
-            _ => d,
-        };
-        let search_cfg = SearchConfig {
-            status: Some(cfg.str("search_status")).filter(|s| !s.is_empty()).unwrap_or_else(|| "securable".into()),
-            result_count: num("result_count", 10),
-            rank: cfg.bool("rank_by_ingame_rate"),
-            price_pool: num("price_pool", 10),
-            global_site: cfg.str("browser_site") == "global",
-        };
         Arc::new(Engine {
             http,
-            search_cfg,
+            search_cfg: Mutex::new(search_config(cfg)),
             cache: Cache::new(cache_dir),
             leagues: Mutex::new(leagues),
             league_lists: Mutex::new(HashMap::new()),
@@ -450,17 +439,27 @@ impl Engine {
         }
     }
 
+    /// 설정 창에서 검색 설정을 바꿨다 → 다음 검색부터
+    pub fn set_search_cfg(&self, cfg: &Config) {
+        *self.search_cfg.lock().unwrap() = search_config(cfg);
+    }
+
+    fn search_cfg(&self) -> SearchConfig {
+        self.search_cfg.lock().unwrap().clone()
+    }
+
     /// 거래소 검색 (옵션 창에서 고른 것으로). 작업 스레드에서 부른다 (통신한다).
     /// 같은 조건을 REUSE_SECS 안에 다시 찾으면 통신하지 않고 지난 결과를 다시 보여 준다 — 거래소 요청 제한도 아낀다
     pub fn trade_search(&self, item: &ParsedItem, selected: &BTreeSet<String>) -> Result<SearchResult, NetError> {
         let http = self.http.as_ref().ok_or_else(|| NetError::Other("통신할 수 없습니다".into()))?;
         let (defs, league, prices) =
             self.search_defs(item.game).ok_or_else(|| NetError::Other("검색 정의 데이터 준비 중 — 잠시 후 다시".into()))?;
-        let key = search_key(&defs, item, &league, selected, &self.search_cfg);
+        let sc = self.search_cfg();
+        let key = search_key(&defs, item, &league, selected, &sc);
         if let Some(r) = key.as_deref().and_then(|k| self.reuse(k)) {
             return Ok(r);
         }
-        let r = run_search(http, &defs, prices.as_deref(), item, &league, selected, &self.search_cfg)?;
+        let r = run_search(http, &defs, prices.as_deref(), item, &league, selected, &sc)?;
         if let Some(k) = key {
             let mut recent = self.recent.lock().unwrap();
             recent.retain(|(kk, t, _)| *kk != k && t.elapsed().as_secs() < REUSE_SECS);
@@ -493,8 +492,9 @@ impl Engine {
     pub fn trade_url(&self, item: &ParsedItem, selected: &BTreeSet<String>) -> Result<String, NetError> {
         let (defs, league, _) =
             self.search_defs(item.game).ok_or_else(|| NetError::Other("검색 정의 데이터 준비 중 — 잠시 후 다시".into()))?;
-        let (query, _) = checked_query(&defs, item, selected, &self.search_cfg.status)?;
-        Ok(query_url(item.game, &league, &query, self.search_cfg.global_site))
+        let sc = self.search_cfg();
+        let (query, _) = checked_query(&defs, item, selected, &sc.status)?;
+        Ok(query_url(item.game, &league, &query, sc.global_site))
     }
 
     #[allow(dead_code)]
@@ -509,16 +509,33 @@ const REUSE_KEEP: usize = 8;
 
 /// 검색 열쇠: 게임·리그·쿼리(고른 옵션과 방향이 다 들어 있다)·결과 설정, 그리고 받은 뒤 결과를 고르는 데
 /// 쓰는 아이템 이름·희귀도 (희귀도 없는 아이템은 이름으로 매물을 거른다). 쿼리를 못 만들면 None (재사용 안 함)
+/// config.json → 검색 설정. 숫자 설정은 없거나 1 미만이면 기본값
+pub fn search_config(cfg: &Config) -> SearchConfig {
+    let num = |k: &str, d: usize| match cfg.f64(k) {
+        v if v >= 1.0 => v as usize,
+        _ => d,
+    };
+    SearchConfig {
+        status: Some(cfg.str("search_status")).filter(|s| !s.is_empty()).unwrap_or_else(|| "securable".into()),
+        result_count: num("result_count", 10),
+        rank: cfg.bool("rank_by_ingame_rate"),
+        price_pool: num("price_pool", 10),
+        global_site: cfg.str("browser_site") == "global",
+    }
+}
+
+/// 같은 검색인지 가리는 열쇠 — 설정도 넣는다 (브라우저 거래소를 바꾸면 결과 창의 주소가 달라진다)
 fn search_key(defs: &Defs, item: &ParsedItem, league: &str, selected: &BTreeSet<String>, cfg: &SearchConfig) -> Option<String> {
     let (q, _) = checked_query(defs, item, selected, &cfg.status).ok()?;
     Some(format!(
-        "{}|{league}|{}|{}|{}|{}|{}|{q}",
+        "{}|{league}|{}|{}|{}|{}|{}|{}|{q}",
         game_key(item.game),
         item.rarity,
         item.name,
         cfg.result_count,
         cfg.rank,
-        cfg.price_pool
+        cfg.price_pool,
+        cfg.global_site
     ))
 }
 
@@ -1248,8 +1265,9 @@ mod search_reuse_test {
         assert!(b.note.contains("통신 없이"));
         // 조건이 다르면 재사용하지 않는다 (열쇠만 비교 — 통신은 하지 않는다)
         let other: BTreeSet<String> = ["mod:0".to_string()].into_iter().collect();
-        let k1 = search_key(&eng.defs.lock().unwrap()[&game].0, &item, &league, &selected, &eng.search_cfg);
-        let k2 = search_key(&eng.defs.lock().unwrap()[&game].0, &item, &league, &other, &eng.search_cfg);
+        let sc = eng.search_cfg();
+        let k1 = search_key(&eng.defs.lock().unwrap()[&game].0, &item, &league, &selected, &sc);
+        let k2 = search_key(&eng.defs.lock().unwrap()[&game].0, &item, &league, &other, &sc);
         assert!(k1.is_some() && k1 != k2);
     }
 }

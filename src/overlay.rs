@@ -115,8 +115,8 @@ const TIMER_WATCH: usize = 1;
 pub enum Action {
     /// 옵션 창의 [검색] — 고른 옵션 키들
     Search(BTreeSet<String>),
-    /// 리그 창의 [적용]
-    PickLeague(String),
+    /// 설정 창의 [적용] — 켜진 선택지 키들 ('league:리그', 'set:이름=값', 'set:이름')
+    ApplySettings(BTreeSet<String>),
     /// [브라우저에서 열기]
     OpenUrl(String),
     /// 옵션 창의 [브라우저에서 열기] — 검색 대신 고른 옵션 그대로 거래소 페이지로 (용병 그룹 둘 이상)
@@ -129,6 +129,46 @@ pub enum Action {
     RememberDps(String, u8),
     /// 시세 창 [◀ 이전 시간]/[다음 시간 ▶] — 거래가 있던 시간대를 최근부터 센 번호
     PriceHour(usize),
+}
+
+/// 설정 창의 리그 격자: 일반 리그 줄 위, 하드코어 줄 아래 (줄마다 2개씩, 받은 순서대로).
+/// 이름은 'Hardcore X' → 'HC X'로 줄인다 (거래소 표시 이름이 id와 다르면 '이름 (id)')
+fn league_rows(leagues: &[(String, String)]) -> Vec<Vec<(String, String)>> {
+    let hc = |id: &str| id.starts_with("Hardcore") || id.starts_with("HC ");
+    let entry = |(id, label): &(String, String)| {
+        let short = |s: &str| match s.strip_prefix("Hardcore ") {
+            Some(rest) => format!("HC {rest}"),
+            None => s.to_string(),
+        };
+        let text = if label == id { short(label) } else { format!("{}  ({id})", short(label)) };
+        (format!("league:{id}"), text)
+    };
+    let mut rows = Vec::new();
+    for want_hc in [false, true] {
+        let part: Vec<(String, String)> = leagues.iter().filter(|(id, _)| hc(id) == want_hc).map(entry).collect();
+        rows.extend(part.chunks(2).map(<[_]>::to_vec));
+    }
+    rows
+}
+
+/// 설정 창에 보여 줄 지금 값 (main::settings_view가 config.json에서 채운다)
+pub struct SettingsView {
+    /// 리그 줄 이름 ('POE2') — 게임을 모르면 리그 줄이 없다
+    pub game_label: String,
+    /// (리그 id, 표시 이름). 비면 리그 줄 대신 league_note
+    pub leagues: Vec<(String, String)>,
+    pub league: String,
+    pub league_note: Option<String>,
+    pub mouse_button: String,
+    pub button_label: String,
+    pub search_status: String,
+    pub result_count: usize,
+    pub rank: bool,
+    pub browser_site: String,
+    pub exit_with_game: bool,
+    pub startup_notification: bool,
+    pub update_check: bool,
+    pub font_scale: f64,
 }
 
 #[derive(Clone)]
@@ -203,7 +243,7 @@ struct Item {
     rect: RECT,
 }
 
-/// 같은 줄에서 하나만 켜지는 선택지들 (radio). required면 끌 수 없다 (리그 창).
+/// 같은 줄에서 하나만 켜지는 선택지들 (radio). required면 끌 수 없다 (설정 창).
 #[derive(Clone)]
 struct Group {
     keys: Vec<String>,
@@ -238,8 +278,8 @@ pub enum Line {
     },
     /// 가로 한 줄 선택지 (하나만). required면 끌 수 없다
     Radio { entries: Vec<(String, String, bool)>, required: bool },
-    /// 세로 선택지 (하나만, 끌 수 없음) — 리그 목록
-    RadioColumn { entries: Vec<(String, String)>, current: String },
+    /// 격자 선택지 (하나만, 끌 수 없음) — 줄마다 cols개, 칸을 맞춘다. 설정 창의 리그 (일반 한 줄·하드코어 한 줄)
+    RadioGrid { rows: Vec<Vec<(String, String)>>, current: String },
     Divider,
     /// (글, 동작 — None이면 흐리게·눌리지 않음, 줄 끝까지 넓게)
     Buttons(Vec<(String, Option<Action>, bool)>),
@@ -297,7 +337,7 @@ pub struct Overlay {
     visible: bool,
     entered: bool,
     grace: Option<RECT>,
-    /// 리그 창이 떠 있는 중 (조회를 막는다)
+    /// 설정 창이 떠 있는 중 (조회를 막는다)
     pub modal: bool,
     content: Vec<Line>,
     /// 누른 버튼 → 메인이 가져간다
@@ -896,27 +936,57 @@ impl Overlay {
                         }
                     }
                 }
-                Line::RadioColumn { entries, current } => {
+                Line::RadioGrid { rows, current } => {
+                    // 칸 너비 = 그 칸 선택지 중 가장 넓은 것 — 줄이 달라도 세로로 줄이 맞는다
+                    let mut col_w: Vec<i32> = Vec::new();
+                    for row in rows {
+                        for (c, (_, text)) in row.iter().enumerate() {
+                            let (w, h) = self.measure(dc, text, Font::Sm, None);
+                            let full = box_size(h) + p(5.0) + w;
+                            if col_w.len() <= c {
+                                col_w.push(0);
+                            }
+                            col_w[c] = col_w[c].max(full);
+                        }
+                    }
                     let mut keys = Vec::new();
-                    for (key, text) in entries {
-                        self.checks.entry(key.clone()).or_insert(key == current);
-                        let (w, h) = self.measure(dc, text, Font::Sm, None);
-                        let bw = box_size(h) + p(5.0);
-                        let r = rect(pad_x + 1, y, pad_x + 1 + bw + w, y + h + p(2.0));
-                        // 고른 리그에만 밝은 상자 (옵션 창 선택지와 같은 모양). 선택지보다 먼저 그린다
-                        let kind = Kind::Band {
-                            even: false,
-                            box_lr: Some((r.left - box_gap, r.right + box_gap)),
-                            box_h: r.bottom - r.top + box_gap / 2,
-                            segs: Vec::new(),
-                            plain: true,
-                            box_if: Some(key.clone()),
-                        };
-                        items.push(Item { kind, rect: rect(1, r.top, 1, r.bottom) });
-                        items.push(Item { kind: Kind::Check { key: key.clone(), text: text.clone(), color: FG }, rect: r });
-                        y = r.bottom + p(4.0); // 상자가 이웃 줄에 붙지 않게
-                        max_r = max_r.max(r.right + box_gap);
-                        keys.push(key.clone());
+                    for row in rows {
+                        let st = band_start(bands, &items, &mut y);
+                        if st.is_none() {
+                            y += p(2.0);
+                        }
+                        let boxed = st.is_some();
+                        let step = if boxed { box_gap * 2 + p(6.0) } else { p(10.0) };
+                        let mut x = pad_x + 1;
+                        let mut row_h = 0;
+                        let mut entry_rects = Vec::new();
+                        for (c, (key, text)) in row.iter().enumerate() {
+                            self.checks.entry(key.clone()).or_insert(key == current);
+                            let (w, h) = self.measure(dc, text, Font::Sm, None);
+                            let r = rect(x, y, x + box_size(h) + p(5.0) + w, y + h + p(2.0));
+                            items.push(Item { kind: Kind::Check { key: key.clone(), text: text.clone(), color: FG }, rect: r });
+                            x += col_w[c] + step;
+                            row_h = row_h.max(r.bottom - r.top);
+                            max_r = max_r.max(r.right + if boxed { box_gap } else { 0 });
+                            keys.push(key.clone());
+                            entry_rects.push((r, key.clone()));
+                        }
+                        y += row_h;
+                        band_end(&mut items, &mut y, st, &mut band_i, None);
+                        if let Some((at, top)) = st {
+                            let even = matches!(items[at].kind, Kind::Band { even: true, .. });
+                            for (k, (r, key)) in entry_rects.into_iter().enumerate() {
+                                let kind = Kind::Band {
+                                    even,
+                                    box_lr: Some((r.left - box_gap, r.right + box_gap)),
+                                    box_h: r.bottom - r.top + box_gap / 2,
+                                    segs: Vec::new(),
+                                    plain: true,
+                                    box_if: Some(key),
+                                };
+                                items.insert(at + 1 + k, Item { kind, rect: rect(1, top, 1, y) });
+                            }
+                        }
                     }
                     groups.push(Group { keys, required: true });
                 }
@@ -1348,7 +1418,7 @@ impl Overlay {
 
     pub fn hide(&mut self) {
         if self.modal {
-            self.modal = false; // 리그 창이 닫힌다 → 막아 뒀던 조회를 다시 허용
+            self.modal = false; // 설정 창이 닫힌다 → 막아 뒀던 조회를 다시 허용
         }
         self.pick_hide();
         self.detail_hide();
@@ -1719,19 +1789,56 @@ impl Overlay {
         self.merc_groups = merc_groups.iter().cloned().collect();
     }
 
-    /// 리그 선택 (열려 있는 동안 조회를 막는다)
-    pub fn show_leagues(&mut self, pos: (i32, i32), game_label: &str, leagues: &[(String, String)], current: &str) {
-        let entries = leagues
-            .iter()
-            .map(|(id, label)| (id.clone(), if label == id { label.clone() } else { format!("{label}  ({id})") }))
-            .collect();
-        let c = vec![
-            Line::Text(format!("{game_label} 리그"), Font::Title, GOLD),
-            Line::Text("바꾸면 그 리그 시세를 다시 받습니다".into(), Font::Sm, DIM),
-            Line::Divider,
-            Line::RadioColumn { entries, current: current.to_string() },
-            Line::Buttons(vec![("적용".into(), Some(Action::PickLeague(String::new())), true)]),
-        ];
+    /// 설정 창 (보조 버튼 + 휠 클릭). 열려 있는 동안 조회를 막는다. [적용]이면 Action::ApplySettings
+    pub fn show_settings(&mut self, pos: (i32, i32), v: &SettingsView) {
+        let radio = |name: &str, cur: &str, opts: &[(String, String)]| Line::Radio {
+            entries: opts.iter().map(|(val, label)| (format!("set:{name}={val}"), label.clone(), val == cur)).collect(),
+            required: true,
+        };
+        let pairs = |opts: &[(&str, &str)]| -> Vec<(String, String)> { opts.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect() };
+        let check = |name: &str, label: &str, on: bool| Line::Check { key: format!("set:{name}"), text: label.into(), on, color: FG };
+        let section = |c: &mut Vec<Line>, t: &str| {
+            c.push(Line::Divider);
+            c.push(Line::Text(t.into(), Font::Sm, DIM));
+        };
+        let mut c = vec![Line::Text("설정".into(), Font::Title, GOLD), Line::Banded];
+
+        if !v.leagues.is_empty() {
+            section(&mut c, &format!("{} 리그 — 바꾸면 그 리그 시세를 다시 받습니다", v.game_label));
+            c.push(Line::RadioGrid { rows: league_rows(&v.leagues), current: format!("league:{}", v.league) });
+        } else if let Some(note) = &v.league_note {
+            section(&mut c, "리그");
+            c.push(Line::Text(note.clone(), Font::Sm, DIM));
+        }
+
+        section(&mut c, "조회 버튼");
+        c.push(radio("mouse_button", &v.mouse_button, &pairs(&[("mouse4", "뒤로 버튼"), ("mouse5", "앞으로 버튼")])));
+
+        section(&mut c, "장비 검색");
+        c.push(radio(
+            "search_status",
+            &v.search_status,
+            &pairs(&[("securable", "즉시 구입"), ("online", "직접 거래"), ("available", "둘 다"), ("any", "전체")]),
+        ));
+        let mut counts: Vec<usize> = vec![5, 10, 15, 20];
+        if !counts.contains(&v.result_count) {
+            counts.push(v.result_count);
+            counts.sort_unstable();
+        }
+        let counts: Vec<(String, String)> = counts.iter().map(|n| (n.to_string(), format!("매물 {n}개"))).collect();
+        c.push(radio("result_count", &v.result_count.to_string(), &counts));
+        c.push(check("rank_by_ingame_rate", "인게임 시세로 환산해 싼 순으로 다시 정렬", v.rank));
+
+        section(&mut c, "「브라우저에서 열기」로 열 거래소");
+        c.push(radio("browser_site", &v.browser_site, &pairs(&[("kakao", "카카오 거래소"), ("global", "국제 거래소 (스팀)")])));
+
+        section(&mut c, "기타");
+        c.push(check("exit_with_game", "게임을 끄면 같이 종료", v.exit_with_game));
+        c.push(check("startup_notification", "켤 때 알림", v.startup_notification));
+        c.push(check("update_check", "켤 때 새 버전 확인", v.update_check));
+        c.push(Line::Text(format!("글자 크기 {:.1}배 — {} + 휠로 조절", v.font_scale, v.button_label), Font::Sm, DIM));
+
+        c.push(Line::Buttons(vec![("적용".into(), Some(Action::ApplySettings(BTreeSet::new())), true)]));
         self.modal = true;
         self.show(Some(pos), c, false);
     }
@@ -1847,14 +1954,10 @@ impl Overlay {
                         self.place(true);
                         Action::Search(chosen)
                     }
-                    Action::PickLeague(_) => {
-                        let chosen = self
-                            .groups
-                            .last()
-                            .and_then(|g| g.keys.iter().find(|k| self.checks.get(*k).copied().unwrap_or(false)).cloned())
-                            .unwrap_or_default();
+                    Action::ApplySettings(_) => {
+                        let chosen = self.chosen();
                         self.hide();
-                        Action::PickLeague(chosen)
+                        Action::ApplySettings(chosen)
                     }
                     Action::OpenUrl(url) => {
                         // 브라우저가 앞으로 나온다 — 결과 창이 그 위에 남아 있을 이유가 없다
@@ -2223,6 +2326,27 @@ unsafe extern "system" fn pick_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 /// 화면에 띄우지 않고 메모리에만 그려 BMP로 남기는 시험 (사용자가 쓰는 화면을 건드리지 않는다).
 /// `OVERLAY_SHOT_DIR=폴더 cargo test --release overlay_render -- --ignored`
 #[cfg(test)]
+mod league_grid_test {
+    use super::*;
+
+    /// 일반 리그 윗줄, 하드코어 아랫줄 (2개씩), 'Hardcore X' → 'HC X', 표시 이름이 다르면 '(id)'
+    #[test]
+    fn league_rows_split() {
+        let l = |id: &str, label: &str| (id.to_string(), label.to_string());
+        let rows = league_rows(&[
+            l("Forbidden Rites", "Forbidden Rites"),
+            l("Hardcore Forbidden Rites", "Hardcore Forbidden Rites"),
+            l("Standard", "Standard"),
+            l("Hardcore", "Hardcore"),
+            l("Event", "이벤트"),
+        ]);
+        let text: Vec<Vec<&str>> = rows.iter().map(|r| r.iter().map(|e| e.1.as_str()).collect()).collect();
+        assert_eq!(text, vec![vec!["Forbidden Rites", "Standard"], vec!["이벤트  (Event)"], vec!["HC Forbidden Rites", "Hardcore"]]);
+        assert_eq!(rows[2][0].0, "league:Hardcore Forbidden Rites");
+    }
+}
+
+#[cfg(test)]
 mod render_test {
     use super::*;
     use windows_sys::Win32::Graphics::Gdi::{GetDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS};
@@ -2564,7 +2688,7 @@ mod render_test {
     }
 
     /// 화면 확인의 기본 시험 — 실제 앱 흐름 그대로 찍는다 (2026-12-07 사용자: 'UI 테스트는 이걸로').
-    /// 실제 캐시 → 엔진 → 실제 파서 → main::show_answer / 리그 창 → 화면째 찍기, 글자 배율별.
+    /// 실제 캐시 → 엔진 → 실제 파서 → main::show_answer / 설정 창 → 화면째 찍기, 글자 배율별.
     /// 장비는 옵션 창의 [검색] 버튼을 눌러 → Engine::trade_search → main::show_searched (검색 결과 창)까지.
     /// 통신은 하지 않는다: Http를 재생 모드로 만들어 거래소 검색·매물·리그 목록에는 거래소 형식의 응답을 주고,
     /// 그 밖의 요청(집계·poe.ninja …)은 '재생 응답 없음' 오류 → 앱이 통신 실패 때처럼 캐시를 쓴다.
@@ -2843,10 +2967,11 @@ mod render_test {
                             }
                             shot(format!("ui_{key}_{name}_result_{sc}.bmp"));
                         }
-                        // 리그 창 (보조 버튼 + 휠 클릭: main::start_leagues → Engine::league_list → show_leagues)
-                        let list = eng.league_list(game).unwrap_or_default();
-                        with(|o| o.show_leagues(at, game.label(), &list, league));
-                        shot(format!("ui_{key}_league_{sc}.bmp"));
+                        // 설정 창 (보조 버튼 + 휠 클릭: main::start_settings → Engine::league_list → main::settings_view)
+                        let list = eng.league_list(game);
+                        let view = crate::settings_view(&crate::config::Config::load(), Some(game), list, league.to_string());
+                        with(|o| o.show_settings(at, &view));
+                        shot(format!("ui_{key}_settings_{sc}.bmp"));
                     }); // 스레드가 끝나면 그 창도 Windows가 없앤다
                 }
             });
@@ -3123,6 +3248,72 @@ mod render_test {
     }
 
     /// `OVERLAY_SHOT_DIR=… cargo test --release overlay_cond_render -- --ignored --nocapture`
+    /// 설정 창: 선택지를 눌러 바꾸고 [적용] → 켜진 키만 넘어간다 (한 줄에 하나, 리그도 하나)
+    /// `cargo test --profile fast overlay_settings_click -- --ignored`
+    #[test]
+    #[ignore]
+    fn overlay_settings_click() {
+        assert!(Overlay::create(1.0));
+        with(|o| {
+            let v = SettingsView {
+                game_label: "POE2".into(),
+                leagues: vec![("Standard".into(), "Standard".into()), ("Forbidden Rites".into(), "Forbidden Rites".into())],
+                league: "Standard".into(),
+                league_note: None,
+                mouse_button: "mouse4".into(),
+                button_label: "뒤로 버튼".into(),
+                search_status: "securable".into(),
+                result_count: 10,
+                rank: true,
+                browser_site: "kakao".into(),
+                exit_with_game: false,
+                startup_notification: true,
+                update_check: true,
+                font_scale: 1.0,
+            };
+            o.show_settings((100, 100), &v);
+            let at = |o: &Overlay, key: &str| {
+                o.items
+                    .iter()
+                    .find_map(|it| match &it.kind {
+                        Kind::Check { key: k, .. } if k == key => Some((it.rect.left + 4, (it.rect.top + it.rect.bottom) / 2)),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{key} 없음"))
+            };
+            for key in ["set:mouse_button=mouse5", "set:result_count=20", "set:browser_site=global", "set:update_check", "set:exit_with_game", "league:Forbidden Rites"] {
+                let (x, y) = at(o, key);
+                o.click(x, y);
+            }
+            // 고른 선택지를 다시 눌러도 꺼지지 않는다 (한 줄에 하나는 늘 켜져 있다)
+            let (x, y) = at(o, "set:browser_site=global");
+            o.click(x, y);
+            let apply = o
+                .items
+                .iter()
+                .find_map(|it| match &it.kind {
+                    Kind::Button { action: Some(Action::ApplySettings(_)), .. } => Some(((it.rect.left + it.rect.right) / 2, (it.rect.top + it.rect.bottom) / 2)),
+                    _ => None,
+                })
+                .expect("적용 버튼");
+            o.click(apply.0, apply.1);
+            let acts = o.take_actions();
+            let Some(Action::ApplySettings(keys)) = acts.first() else { panic!("적용 동작 없음") };
+            let want = [
+                "league:Forbidden Rites",
+                "set:browser_site=global",
+                "set:exit_with_game",
+                "set:mouse_button=mouse5",
+                "set:rank_by_ingame_rate",
+                "set:result_count=20",
+                "set:search_status=securable",
+                "set:startup_notification",
+            ];
+            assert_eq!(keys.iter().map(String::as_str).collect::<Vec<_>>(), want);
+            assert!(!o.modal, "닫히면 조회를 다시 허용");
+        });
+    }
+
     #[test]
     #[ignore]
     fn overlay_cond_render() {

@@ -5,7 +5,7 @@
 //! 2단계: 보조 버튼 → 커서 아래 아이템 복사 → 파싱.
 //! 3a단계: 게임이 켜지면 시세를 준비하고, 화폐류는 인게임 교환소·poe.ninja 시세를 낸다.
 //! 3b단계: 장비는 거래소를 검색하고 인게임 시세로 다시 정렬한다.
-//! 4단계(지금): 오버레이 화면 — 시세 창, 검색 옵션 창, 매물 목록, 리그 창, 글자 크기.
+//! 4단계(지금): 오버레이 화면 — 시세 창, 검색 옵션 창, 매물 목록, 설정 창, 글자 크기.
 //!
 //! 구조: 숨은 창 하나 + 메시지 루프 하나(메인 스레드)가 모든 이벤트를 받는다.
 //!   트레이 클릭 · 셸 훅(게임 켜짐) · 게임 종료 알림 · 마우스 조합 · 안전망 타이머
@@ -106,8 +106,8 @@ enum Lookup {
     Unmatched(u64, Vec<String>),
     /// 옵션 창 [브라우저에서 열기]에 쓸 주소가 나왔다 → 메인 스레드에서 창을 닫고 연다
     OpenQueryUrl(u64, String),
-    /// 리그 창에 띄울 목록
-    Leagues(Game, (i32, i32), Option<Vec<(String, String)>>, String),
+    /// 설정 창 (게임을 알면 그 게임의 리그 목록·지금 리그도)
+    Settings(Option<Game>, (i32, i32), Option<Vec<(String, String)>>, String),
     /// 시세 창 [◀ 이전 시간]/[다음 시간 ▶]의 결과 — 떠 있는 시세 창 자리에서 바꾼다 (seq가 지금 것이어야)
     PriceHour(u64, Box<item::ParsedItem>, engine::Answer),
 }
@@ -127,6 +127,8 @@ struct State {
     started: Instant,
     /// 옵션 창에 떠 있는 아이템 ([검색]을 누르면 이걸로 찾는다)
     current: Option<Box<item::ParsedItem>>,
+    /// 설정 창의 리그 줄이 어느 게임 것인가 ([적용] 때 쓴다)
+    settings_game: Option<Game>,
 }
 
 thread_local! {
@@ -254,7 +256,7 @@ fn cursor() -> (i32, i32) {
 fn start_lookup(main: HWND) {
     let Some(game) = with(|s| s.game).flatten() else { return };
     if overlay::with(|o| o.modal).unwrap_or(false) {
-        return; // 리그 창이 떠 있는 동안은 조회하지 않는다
+        return; // 설정 창이 떠 있는 동안은 조회하지 않는다
     }
     if BUSY.swap(true, Ordering::AcqRel) {
         return; // 이미 조회 중
@@ -329,17 +331,103 @@ fn start_price_hour(main: HWND, back: usize) {
     });
 }
 
-/// 보조 버튼 + 휠 클릭 → 리그 창 (목록은 작업 스레드에서 받는다)
-fn start_leagues(main: HWND) {
+/// 보조 버튼 + 휠 클릭 → 설정 창 (리그 목록은 작업 스레드에서 받는다)
+fn start_settings(main: HWND) {
     let Some(game) = watcher::foreground_game().map(|(_, g)| g) else { return };
     let target = main as isize;
     let pos = cursor();
-    let _ = std::thread::Builder::new().name("leagues".into()).spawn(move || {
+    let _ = std::thread::Builder::new().name("settings".into()).spawn(move || {
         let Some(e) = ENGINE.get() else { return };
         let list = e.league_list(game);
         let current = e.current_league(game).unwrap_or_default();
-        send(Lookup::Leagues(game, pos, list, current), target);
+        send(Lookup::Settings(Some(game), pos, list, current), target);
     });
+}
+
+/// 설정 창에 보여 줄 지금 값. game이 없으면 리그 줄을 빼고, 목록을 못 받았으면 안내만
+pub(crate) fn settings_view(cfg: &Config, game: Option<Game>, list: Option<Vec<(String, String)>>, league: String) -> overlay::SettingsView {
+    let sc = engine::search_config(cfg);
+    let button = cfg.str("mouse_button");
+    let league_note = match (game, &list) {
+        (None, _) => None,
+        (Some(_), Some(l)) if !l.is_empty() => None,
+        (Some(_), _) => Some("리그 목록을 받지 못했습니다 — 잠시 후 다시 열어 주세요".into()),
+    };
+    overlay::SettingsView {
+        game_label: game.map(|g| g.label().to_string()).unwrap_or_default(),
+        leagues: if game.is_some() { list.unwrap_or_default() } else { Vec::new() },
+        league,
+        league_note,
+        mouse_button: if button.eq_ignore_ascii_case("mouse5") { "mouse5".into() } else { "mouse4".into() },
+        button_label: mouse::button_label(&button).trim_start_matches("마우스 ").to_string(),
+        search_status: sc.status,
+        result_count: sc.result_count,
+        rank: sc.rank,
+        browser_site: if sc.global_site { "global".into() } else { "kakao".into() },
+        exit_with_game: cfg.bool("exit_with_game"),
+        startup_notification: cfg.bool("startup_notification"),
+        update_check: cfg.bool("update_check"),
+        font_scale: match cfg.f64("font_scale") {
+            s if s > 0.0 => s,
+            _ => 1.0,
+        },
+    }
+}
+
+/// 설정 창 [적용] — 바뀐 것만 config.json에 쓰고 바로 반영한다
+fn apply_settings(keys: &std::collections::BTreeSet<String>) {
+    let radio = |name: &str| {
+        let head = format!("set:{name}=");
+        keys.iter().find_map(|k| k.strip_prefix(head.as_str()).map(str::to_string))
+    };
+    let check = |name: &str| keys.contains(&format!("set:{name}"));
+    let mut changed: Vec<String> = Vec::new();
+    with(|s| {
+        let mut put = |key: &str, v: serde_json::Value, shown: String| {
+            let same = match &v {
+                serde_json::Value::Bool(b) => s.cfg.bool(key) == *b,
+                serde_json::Value::Number(n) => n.as_f64() == Some(s.cfg.f64(key)),
+                serde_json::Value::String(t) => s.cfg.str(key) == *t,
+                _ => false,
+            };
+            if !same {
+                s.cfg.set(key, v);
+                changed.push(shown);
+            }
+        };
+        for name in ["mouse_button", "search_status", "browser_site"] {
+            if let Some(v) = radio(name) {
+                put(name, serde_json::json!(v), format!("{name} = {v}"));
+            }
+        }
+        if let Some(n) = radio("result_count").and_then(|v| v.parse::<u64>().ok()) {
+            put("result_count", serde_json::json!(n), format!("result_count = {n}"));
+        }
+        for name in ["rank_by_ingame_rate", "exit_with_game", "startup_notification", "update_check"] {
+            let on = check(name);
+            put(name, serde_json::json!(on), format!("{name} = {on}"));
+        }
+        mouse::set_button(&s.cfg.str("mouse_button"));
+        if let Some(e) = ENGINE.get() {
+            e.set_search_cfg(&s.cfg);
+        }
+    });
+    if !changed.is_empty() {
+        log!("설정 변경: {}", changed.join(", "));
+    }
+    // 리그 (설정 창을 연 게임의 것)
+    let league = keys.iter().find_map(|k| k.strip_prefix("league:")).unwrap_or("");
+    let Some(game) = with(|s| s.settings_game).flatten() else { return };
+    let now = ENGINE.get().and_then(|e| e.current_league(game)).unwrap_or_default();
+    if league.is_empty() || league == now {
+        return;
+    }
+    log!("리그 변경: {league} — 시세를 다시 받는 중");
+    if let Some(e) = ENGINE.get() {
+        e.set_league(game, league);
+    }
+    let key = if game == Game::Poe1 { "league_poe1" } else { "league_poe2" };
+    with(|s| s.cfg.set(key, serde_json::json!(league)));
 }
 
 /// 검색 결과 → 결과 창 (실패면 오류를 옵션 창 자리에)
@@ -455,14 +543,15 @@ fn on_items() {
                     overlay::with(|o| o.reshow_price(it.game, &title, &league, status, &criteria, &view));
                 }
             }
-            Lookup::Leagues(game, pos, list, current) => match list {
-                Some(l) if !l.is_empty() => {
-                    overlay::with(|o| o.show_leagues(pos, game.label(), &l, &current));
+            Lookup::Settings(game, pos, list, current) => {
+                let view = with(|s| {
+                    s.settings_game = game;
+                    settings_view(&s.cfg, game, list, current)
+                });
+                if let Some(view) = view {
+                    overlay::with(|o| o.show_settings(pos, &view));
                 }
-                _ => {
-                    overlay::with(|o| o.show_error("리그 목록을 받지 못했습니다", Some(pos)));
-                }
-            },
+            }
         }
     }
 }
@@ -491,21 +580,7 @@ fn on_ui(main: HWND) {
                 log!("브라우저로 열기: {url}");
                 tray::open_str(&url);
             }
-            overlay::Action::PickLeague(league) => {
-                let Some(game) = watcher::foreground_game().map(|(_, g)| g).or_else(|| with(|s| s.game).flatten()) else {
-                    continue;
-                };
-                let now = ENGINE.get().and_then(|e| e.current_league(game)).unwrap_or_default();
-                if league.is_empty() || league == now {
-                    continue;
-                }
-                log!("리그 변경: {league} — 시세를 다시 받는 중");
-                if let Some(e) = ENGINE.get() {
-                    e.set_league(game, &league);
-                }
-                let key = if game == Game::Poe1 { "league_poe1" } else { "league_poe2" };
-                with(|s| s.cfg.set(key, serde_json::json!(league)));
-            }
+            overlay::Action::ApplySettings(keys) => apply_settings(&keys),
         }
     }
 }
@@ -577,7 +652,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_APP_ITEM => on_items(),
         WM_APP_UI => on_ui(hwnd),
         WM_APP_FONT => on_font(wparam == 1),
-        WM_APP_LEAGUE => start_leagues(hwnd),
+        WM_APP_LEAGUE => start_settings(hwnd),
         WM_TIMER if wparam == TIMER_SAFETY => check(hwnd),
         WM_APP_UPDATED => {
             mouse::stop();
@@ -707,6 +782,7 @@ fn main() {
             items: rx,
             started: Instant::now(),
             current: None,
+            settings_game: None,
         })
     });
 

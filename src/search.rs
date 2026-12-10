@@ -2627,6 +2627,7 @@ pub fn rank_listings(prices: Option<&Prices>, game: Game, listings: Vec<Listing>
     ordered.into_iter().map(|x| x.2).chain(unknown).collect()
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct SearchConfig {
     pub status: String,
     pub result_count: usize,
