@@ -1099,6 +1099,11 @@ pub fn mod_options_with(defs: &Defs, item: &ParsedItem, sd: Option<&StatDesc>) -
         let on = matches!(fid.as_str(), "misc:corrupted" | "misc:twice_corrupted");
         out.push((format!("flag:{fid}"), text, on, "flag"));
     }
+    // 타락하지 않은 아이템: 「타락 제외」 (기본 체크, 2026-12-10 사용자 요청) — 타락 매물은 더 바꿀 수 없어 보통 싸게 나와
+    // 시세를 끌어내린다. 타락한 아이템의 「타락」 표식과 짝이라 같은 '아이템 표식' 칸 맨 밑에 둔다
+    if !item.corrupted && matches!(item.rarity.as_str(), "일반" | "마법" | "희귀" | "고유" | "젬") {
+        out.push(("not_corrupted".into(), "타락 제외".into(), true, "flag"));
+    }
     for (i, (_, line)) in item.merc_mods.iter().enumerate() {
         let (label, kind) = if is_merc_support(line) { (format!("└ {line}"), "merc_support") } else { (line.clone(), "merc_skill") };
         out.push((format!("merc:{i}"), label, false, kind));
@@ -1592,6 +1597,11 @@ pub fn build_query_with(
         // 베이스나 카테고리로 찾으면 같은 베이스의 고유가 섞인다 (6연결 고급 로브 → 타불라 라사)
         set_filter(&mut filters, "type_filters", "rarity", json!({"option": "nonunique"}));
         info.criteria.push("고유 제외".into());
+    }
+    if sel("not_corrupted") && !item.corrupted {
+        set_filter(&mut filters, "misc_filters", "corrupted", json!({"option": "false"}));
+        // 옵션 창은 「타락 제외」, 조건 목록은 다른 필터처럼 '이름: 값' (2026-12-10 사용자)
+        info.criteria.push("타락: 아니요".into());
     }
     if let (true, Some(l)) = (sel("ilvl"), item.item_level) {
         set_filter(&mut filters, "misc_filters", "ilvl", json!({"min": l}));
