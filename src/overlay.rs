@@ -71,6 +71,10 @@ const BAND_EVEN: COLORREF = rgb(0x121212);
 const BAND_ODD: COLORREF = rgb(0x1e1e1e);
 const LBOX_EVEN: COLORREF = rgb(0x262626);
 const LBOX_ODD: COLORREF = rgb(0x2e2e2e);
+/// 마우스를 올린 매물 띠
+const BAND_HOVER: COLORREF = rgb(0x2c2a24);
+/// 마법 아이템 이름 (인게임 표기색)
+const MAGIC: COLORREF = rgb(0x8888ff);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Font {
@@ -169,6 +173,8 @@ pub struct Band {
     pub boxed: Vec<Seg>,
     pub after: Vec<Seg>,
     pub right: Vec<Vec<Seg>>,
+    /// 마우스를 올리면 정보 창을 띄울 매물 번호 (Overlay::details)
+    pub hover: Option<usize>,
 }
 
 /// 배치된 조각: x는 왼쪽 끝 (from_right면 내용 오른쪽 끝에서 조각 왼쪽까지의 거리)
@@ -277,6 +283,15 @@ pub struct Overlay {
     pick_items: Vec<Item>,
     pick_size: (i32, i32),
     pick_pos: Option<(i32, i32)>,
+    /// 매물 정보 창 (결과 창의 매물 줄에 마우스를 올리면 옆에 뜬다): 창, 칸, 크기, 화면 자리 (떠 있을 때만)
+    detail_hwnd: HWND,
+    detail_items: Vec<Item>,
+    detail_size: (i32, i32),
+    detail_pos: Option<(i32, i32)>,
+    /// 결과 창 매물마다의 정보 (show_results가 채운다), 마우스를 올린 매물, 매물 띠 자리 (위, 아래, 매물 번호)
+    details: Vec<Option<std::sync::Arc<crate::search::ListingDetail>>>,
+    hover: Option<usize>,
+    hover_rows: Vec<(i32, i32, usize)>,
     pos: Option<(i32, i32)>,
     anchor: (i32, i32),
     visible: bool,
@@ -561,6 +576,28 @@ impl Overlay {
                 null(),
             );
             round_corners(pick_hwnd);
+            // 매물 정보 창 — 보기만 (누르기 없음)
+            let detail_class = wide("PoeMarketListingDetail");
+            let mut dc: WNDCLASSW = std::mem::zeroed();
+            dc.lpfnWndProc = Some(detail_wndproc);
+            dc.hInstance = hinst;
+            dc.lpszClassName = detail_class.as_ptr();
+            RegisterClassW(&dc);
+            let detail_hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                detail_class.as_ptr(),
+                wide("PoeMarket 매물").as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                null_mut(),
+                null_mut(),
+                hinst,
+                null(),
+            );
+            round_corners(detail_hwnd);
             let mut o = Overlay {
                 hwnd,
                 scale: scale.clamp(SCALE_MIN, SCALE_MAX),
@@ -579,6 +616,13 @@ impl Overlay {
                 pick_items: Vec::new(),
                 pick_size: (0, 0),
                 pick_pos: None,
+                detail_hwnd,
+                detail_items: Vec::new(),
+                detail_size: (0, 0),
+                detail_pos: None,
+                details: Vec::new(),
+                hover: None,
+                hover_rows: Vec::new(),
                 groups: Vec::new(),
                 size: (0, 0),
                 size_prev: (0, 0),
@@ -677,6 +721,7 @@ impl Overlay {
         let one = self.check_line_h;
         let box_size = |_h: i32| (one as f64 * 0.75).round() as i32;
         let mut bands = false; // Line::Banded를 만난 뒤부터
+        let mut hover_rows = Vec::new();
         let band_pad = p(5.0);
         let mut band_i = 0usize;
         // 띠 시작: (칸 목록에서 띠를 끼울 자리, 띠 위 끝)
@@ -965,6 +1010,9 @@ impl Overlay {
                         max_r = max_r.max(x + if b.right.is_empty() { 0 } else { p(16.0) + right_w });
                         // 가로는 창 너비가 정해진 뒤 창 끝까지 편다
                         items.push(Item { kind: Kind::Band { even: bi % 2 == 0, box_lr, box_h, segs, plain: false, box_if: None }, rect: rect(1, y, 1, y + band_h) });
+                        if let Some(i) = b.hover {
+                            hover_rows.push((y, y + band_h, i));
+                        }
                         y += band_h;
                     }
                     y += p(2.0);
@@ -1058,6 +1106,7 @@ impl Overlay {
         }
         self.items = items;
         self.groups = groups;
+        self.hover_rows = hover_rows;
         // 띠 묶음으로 끝나는 창(시세 창)은 마지막 띠를 창 아래 끝에 붙인다 — 띠 뒤 여백 + 창 여백이
         // 빈 줄처럼 남았다. 둥근 모서리는 Windows가 띠까지 함께 깎는다
         let bottom = if matches!(self.content.last(), Some(Line::Bands(_))) { y - p(2.0) + 1 } else { y + pad_y + 1 };
@@ -1131,6 +1180,99 @@ impl Overlay {
         }
         if self.dps_open {
             self.pick_show(); // 이름표 자리·합계가 바뀌었을 수 있다 (처음 열 때는 본 창 위로 올린다)
+        }
+        if let Some(i) = self.hover {
+            self.detail_show(i); // 글자 크기를 바꿨다 → 정보 창도 새 크기로
+        }
+    }
+
+    // ---------------- 매물 정보 창 ----------------
+
+    /// 결과 창 안 (x, y)에 마우스가 있다 → 그 매물 줄을 밝히고 정보 창을 띄운다 (줄 밖이면 닫는다)
+    fn hover_at(&mut self, x: i32, y: i32) {
+        let inside = x >= 0 && x < self.size.0;
+        let row = if inside { self.hover_rows.iter().find(|&&(t, b, _)| y >= t && y < b).map(|&(_, _, i)| i) } else { None };
+        let row = row.filter(|i| self.details.get(*i).is_some_and(|d| d.is_some()));
+        if row == self.hover {
+            return;
+        }
+        self.hover = row;
+        unsafe { InvalidateRect(self.hwnd, null(), 0) };
+        match row {
+            Some(i) => self.detail_show(i),
+            None => self.detail_hide(),
+        }
+    }
+
+    /// 매물 i의 정보 창을 결과 창 오른쪽(모자라면 왼쪽)에, 그 줄 높이에 맞춰 띄운다
+    fn detail_show(&mut self, i: usize) {
+        use crate::search::DetailKind as K;
+        let (Some(Some(d)), Some((wx, wy))) = (self.details.get(i).cloned(), self.pos) else { return };
+        let Some(&(top, _, _)) = self.hover_rows.iter().find(|r| r.2 == i) else { return };
+        let m = self.margin();
+        let p = |v: f64| px(v * m, self.dpi);
+        let (pad_x, pad_y) = (p(10.0), p(8.0));
+        let name_color = match d.rarity {
+            "고유" => UNIQUE,
+            "희귀" => GOLD,
+            "마법" => MAGIC,
+            _ => FG,
+        };
+        let wrap = self.wrap_px();
+        let dc = unsafe { GetDC(self.detail_hwnd) };
+        let mut items = Vec::new();
+        let mut y = pad_y;
+        let mut max_w = 0;
+        for (kind, text) in &d.lines {
+            if *kind == K::Sep {
+                y += p(4.0);
+                items.push(Item { kind: Kind::Divider, rect: rect(pad_x, y, pad_x, y + 1) });
+                y += 1 + p(4.0);
+                continue;
+            }
+            let (font, color) = match kind {
+                K::Name => (Font::Strong, name_color),
+                K::Base => (Font::Body, name_color),
+                K::Prop => (Font::Sm, FG),
+                K::Req => (Font::Sm, DIM),
+                K::Enchant | K::Rune | K::Crafted => (Font::Sm, ENCHANT),
+                K::RuneBound => (Font::Sm, DIM),
+                K::Fractured => (Font::Sm, FRACTURED),
+                K::Flag => (Font::Sm, ERROR),
+                K::Implicit | K::Explicit | K::Desecrated | K::Sep => (Font::Sm, FG),
+            };
+            let (w, h) = self.measure(dc, text, font, Some(wrap));
+            items.push(Item { kind: Kind::Text { text: text.clone(), font, color, wrap: true }, rect: rect(pad_x, y, pad_x + w, y + h) });
+            max_w = max_w.max(w);
+            y += h;
+        }
+        unsafe { ReleaseDC(self.detail_hwnd, dc) };
+        let (w, h) = (max_w + pad_x * 2, y + pad_y);
+        for it in items.iter_mut() {
+            if matches!(it.kind, Kind::Divider) {
+                it.rect.right = w - pad_x;
+            }
+        }
+        self.detail_items = items;
+        self.detail_size = (w, h);
+        let gap = p(4.0);
+        let area = self.work_area(wx, wy);
+        let mut x = wx + self.size.0 + gap;
+        if x + w > area.right {
+            x = wx - gap - w; // 오른쪽이 모자라면 왼쪽에
+        }
+        let x = x.max(area.left).min(area.right - w);
+        let y = (wy + top).min(area.bottom - h).max(area.top);
+        self.detail_pos = Some((x, y));
+        unsafe {
+            SetWindowPos(self.detail_hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            InvalidateRect(self.detail_hwnd, null(), 0);
+        }
+    }
+
+    fn detail_hide(&mut self) {
+        if self.detail_pos.take().is_some() {
+            unsafe { ShowWindow(self.detail_hwnd, SW_HIDE) };
         }
     }
 
@@ -1209,6 +1351,8 @@ impl Overlay {
             self.modal = false; // 리그 창이 닫힌다 → 막아 뒀던 조회를 다시 허용
         }
         self.pick_hide();
+        self.detail_hide();
+        self.hover = None;
         self.visible = false;
         self.pos = None;
         self.grace = None;
@@ -1224,6 +1368,9 @@ impl Overlay {
         let (w, h) = self.size;
         let mut pt = POINT { x: 0, y: 0 };
         unsafe { GetCursorPos(&mut pt) };
+        if self.hover.is_some() {
+            self.hover_at(pt.x - x, pt.y - y); // 창 밖으로 나가면 마우스 이동 알림이 안 온다 → 여기서 닫는다
+        }
         let d = px(ENTER_DEPTH as f64, self.dpi);
         if !self.entered && pt.x >= x + d && pt.x <= x + w - d && pt.y >= y + d && pt.y <= y + h - d {
             self.entered = true; // 창 안까지 들어왔다 → 커서 자리 여유는 이제 불필요
@@ -1269,6 +1416,9 @@ impl Overlay {
         self.bases.clear();
         self.merc_groups.clear();
         self.pick_hide();
+        self.detail_hide();
+        self.hover = None;
+        self.details.clear();
         self.dps_pick = None;
         self.dps_key = None;
         self.dps_view = None;
@@ -1449,33 +1599,32 @@ impl Overlay {
         if r.listings.is_empty() {
             c.push(Line::Padded("매물 없음".into(), Font::Body, DIM, 6));
         } else {
-            // 같은 가격(수·화폐)이 이어지면 한 띠로 묶는다 (매물은 가격순이라 같은 가격은 붙어 온다):
-            // [3× 그림 카오스 오브] ≈ 312× 그림 …… 3개 · 5분~2시간 전 (2026-12-06 시안 B)
+            // 매물 한 줄에 하나: [3× 그림 카오스 오브] ≈ 312× 그림 …… 5분 전. 줄에 마우스를 올리면 옆에 아이템 정보.
+            // 같은 가격(수·화폐)이 이어지면 가격을 흐리게 — 반복이 덜 거슬리게 (2026-12-10, 예전엔 한 띠로 묶었다)
             // (계정 이름은 뺐다 — 길이가 제각각이라 창을 넓히는데 오버레이에선 쓸 데가 없다)
-            let mut groups: Vec<Vec<&crate::search::Listing>> = Vec::new();
-            for l in &r.listings {
-                let same = |g: &Vec<&crate::search::Listing>| g[0].amount_text() == l.amount_text() && g[0].currency == l.currency;
-                match groups.last_mut() {
-                    Some(g) if same(g) => g.push(l),
-                    _ => groups.push(vec![l]),
-                }
-            }
-            let bands = groups
+            let mut prev: Option<(String, &str)> = None;
+            let bands = r
+                .listings
                 .iter()
-                .map(|g| {
-                    let l = g[0];
-                    let ages: Vec<i64> = g.iter().filter_map(|x| x.age_secs()).collect();
-                    let newest = ages.iter().min().map(|s| crate::search::age_label(*s)).unwrap_or_default();
-                    let oldest = ages.iter().max().map(|s| crate::search::age_label(*s)).unwrap_or_default();
-                    let n = g.len();
-                    // 개수 칸(1개면 비움) · 언제 칸 (가장 최근~가장 오래된, 같은 단위로 겹치면 하나)
-                    let count = if n > 1 { vec![Seg::Text(format!("{n}개"), Font::Strong, FG)] } else { vec![] };
-                    let when = if newest == oldest { newest } else { format!("{}~{oldest}", newest.trim_end_matches(" 전")) };
-                    let right = vec![count, vec![Seg::Text(when, Font::Sm, DIM)]];
+                .enumerate()
+                .map(|(i, l)| {
+                    let key = (l.amount_text(), l.currency.as_str());
+                    let same = prev.as_ref() == Some(&key);
+                    prev = Some(key);
+                    let mut boxed = money_segs(r.game, &l.amount_text(), &l.currency, &l.currency_name);
+                    if same {
+                        for sg in boxed.iter_mut() {
+                            if let Seg::Text(_, _, c) = sg {
+                                *c = DIM;
+                            }
+                        }
+                    }
+                    let when = l.age_secs().map(crate::search::age_label).unwrap_or_default();
                     Band {
-                        boxed: money_segs(r.game, &l.amount_text(), &l.currency, &l.currency_name),
+                        boxed,
                         after: l.conv().map(|(t, c)| small_money(r.game, &format!("≈ {t}"), c, DIM)).unwrap_or_default(),
-                        right,
+                        right: vec![vec![Seg::Text(when, Font::Sm, DIM)]],
+                        hover: l.detail.is_some().then_some(i),
                     }
                 })
                 .collect();
@@ -1486,6 +1635,7 @@ impl Overlay {
         }
         // 검색하는 사이 커서가 벗어나 창이 치워졌을 수 있다 — 그래도 띄운다 (있던 자리 또는 커서 옆)
         self.show(None, c, true);
+        self.details = r.listings.iter().map(|l| l.detail.clone()).collect();
     }
 
     /// 검색 옵션 창. 고른 뒤 [검색]을 누르면 Action::Search.
@@ -1757,6 +1907,10 @@ impl Overlay {
         self.paint_items(hdc, &self.pick_items, self.pick_size);
     }
 
+    fn detail_paint(&self, hdc: HDC) {
+        self.paint_items(hdc, &self.detail_items, self.detail_size);
+    }
+
     fn paint_items(&self, hdc: HDC, items: &[Item], size: (i32, i32)) {
         let (w, h) = size;
         unsafe {
@@ -1803,7 +1957,8 @@ impl Overlay {
                     Kind::Band { even, box_lr, box_h, segs, plain, box_if } => {
                         let pp = |v: f64| px(v * self.margin(), self.dpi);
                         if !*plain {
-                            fill(r, if *even { BAND_EVEN } else { BAND_ODD });
+                            let hot = self.hover.is_some_and(|h| self.hover_rows.iter().any(|&(t, _, i)| i == h && t == r.top));
+                            fill(r, if hot { BAND_HOVER } else if *even { BAND_EVEN } else { BAND_ODD });
                         }
                         let show_box = box_if.as_ref().is_none_or(|k| self.checks.get(k).copied().unwrap_or(false));
                         if let (Some((l, rr)), true) = (box_lr, show_box) {
@@ -1996,7 +2151,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             SetCursor(if c.is_null() { LoadCursorW(null_mut(), IDC_ARROW) } else { c });
             return 1;
         }
-        WM_MOUSEMOVE => return 0,
+        WM_MOUSEMOVE => {
+            let (x, y) = ((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32);
+            with(|o| o.hover_at(x, y));
+            return 0;
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// 매물 정보 창: 그리기만 (닫는 건 본 창이 — 마우스가 매물 줄을 벗어나면)
+unsafe extern "system" fn detail_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+        WM_ERASEBKGND => return 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            with(|o| o.detail_paint(hdc));
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        WM_SETCURSOR if (lparam & 0xFFFF) as u32 == HTCLIENT => {
+            let c = GAME_CURSOR.load(Ordering::Relaxed);
+            SetCursor(if c.is_null() { LoadCursorW(null_mut(), IDC_ARROW) } else { c });
+            return 1;
+        }
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -2185,6 +2366,7 @@ mod render_test {
             pivot_ko: crate::exchange::unit_ko(game),
             pivot_cur: crate::exchange::pivot_id(game),
             currency_name: name.into(),
+            detail: None,
         };
         for (game, cur, name, pv, file) in [
             (Game::Poe1, "chaos", "카오스 오브", 312.0, "results_poe1.bmp"),
@@ -2386,7 +2568,7 @@ mod render_test {
     /// 장비는 옵션 창의 [검색] 버튼을 눌러 → Engine::trade_search → main::show_searched (검색 결과 창)까지.
     /// 통신은 하지 않는다: Http를 재생 모드로 만들어 거래소 검색·매물·리그 목록에는 거래소 형식의 응답을 주고,
     /// 그 밖의 요청(집계·poe.ninja …)은 '재생 응답 없음' 오류 → 앱이 통신 실패 때처럼 캐시를 쓴다.
-    /// 쿼리 만들기·응답 읽기·환산·묶기·결과 창은 모두 원래 코드. 손으로 짠 줄(Line)로 찍으면 실제 창과 달라진다.
+    /// 쿼리 만들기·응답 읽기·환산·결과 창은 모두 원래 코드. 손으로 짠 줄(Line)로 찍으면 실제 창과 달라진다.
     ///
     /// `SCREEN_SHOT_DIR=… cargo test --profile fast ui_real -- --ignored --nocapture`
     /// - 캐시: CACHE_DIR (없으면 dist/PoeMarket의 *.json을 임시 폴더로 복사해서 — 실제 앱 데이터는 건드리지 않는다)
@@ -2437,7 +2619,7 @@ mod render_test {
                 }
             }
         }
-        // 거래소 응답 (재생). 매물: (가격, 화폐, 몇 분 전) — 같은 가격 묶기·화폐 환산·시간 표시가 다 나오게
+        // 거래소 응답 (재생). 매물: (가격, 화폐, 몇 분 전) — 같은 가격 흐리게·화폐 환산·시간 표시가 다 나오게
         const LISTINGS: [(&str, &[(f64, &str, i64)]); 2] = [
             ("trade/", &[(3.0, "chaos", 5), (3.0, "chaos", 12), (3.0, "chaos", 95), (5.0, "chaos", 30), (1.0, "divine", 8),
                          (1.5, "divine", 180), (120.0, "chaos", 60 * 26), (2.0, "exalted", 3), (8.0, "chaos", 45), (10.0, "chaos", 600)]),
@@ -2704,6 +2886,7 @@ mod render_test {
             pivot_ko: "카오스",
             pivot_cur: "chaos",
             currency_name: name.into(),
+            detail: None,
         };
         let res = SearchResult {
             game: Game::Poe1,
@@ -2782,10 +2965,11 @@ mod render_test {
     }
 
     /// 같은 가격 묶기: '3개 · 5분~2시간 전' (화면에 띄워 찍는다)
-    /// `SCREEN_SHOT_DIR=… ICON_DIR=… cargo test --profile fast overlay_group_results -- --ignored`
+    /// 매물 한 줄에 하나 (같은 가격이 이어지면 흐리게) + 줄에 마우스를 올리면 옆에 정보 창 (실제 POE2 매물 3개 정보).
+    /// `SCREEN_SHOT_DIR=… ICON_DIR=… cargo test --profile fast overlay_listing_rows -- --ignored`
     #[test]
     #[ignore]
-    fn overlay_group_results() {
+    fn overlay_listing_rows() {
         use crate::search::{Listing, SearchResult};
         use crate::watcher::Game;
         let Ok(dir) = std::env::var("SCREEN_SHOT_DIR") else { return };
@@ -2806,6 +2990,7 @@ mod render_test {
             pivot_ko: "카오스",
             pivot_cur: "chaos",
             currency_name: name.into(),
+            detail: None,
         };
         let listings = vec![
             l(3.0, "chaos", "카오스 오브", "2026-12-01T04:55:00Z", Some(3.0)),
@@ -2819,6 +3004,12 @@ mod render_test {
             l(2.5, "alch", "연금술의 오브", "2026-11-29T05:00:00Z", None),
             l(2.5, "alch", "연금술의 오브", "2026-11-29T03:00:00Z", None),
         ];
+        // 실제 매물 정보를 돌려 가며 붙인다 (마지막 둘은 정보 없음 → 올려도 창이 안 뜬다)
+        let sample: serde_json::Value = serde_json::from_str(crate::search::listing_info::SAMPLE).unwrap();
+        let mut listings = listings;
+        for (i, l) in listings.iter_mut().enumerate().take(8) {
+            l.detail = crate::search::listing_detail(&sample["result"][i % 3]["item"]).map(std::sync::Arc::new);
+        }
         let r = SearchResult {
             game: Game::Poe1,
             label: "죄인 삼각모".into(),
@@ -2830,28 +3021,71 @@ mod render_test {
             status_text: "온라인".into(),
             criteria: vec!["최대 생명력 +80 이상".into()],
         };
-        let hwnd = with(|o| {
+        let (hwnd, detail) = with(|o| {
             o.show_results(&r);
-            // 10개 → 같은 가격끼리 5띠
-            assert_eq!(o.items.iter().filter(|it| matches!(it.kind, Kind::Band { .. })).count(), 5);
-            o.hwnd
+            // 10개 → 10띠, 마우스를 올릴 수 있는 건 정보가 있는 8개
+            assert_eq!(o.items.iter().filter(|it| matches!(it.kind, Kind::Band { .. })).count(), 10);
+            assert_eq!(o.hover_rows.len(), 8);
+            (o.hwnd, o.detail_hwnd)
         })
         .unwrap();
-        screen_shot(hwnd, &std::path::Path::new(&dir).join("group.bmp"));
+        screen_shot(hwnd, &std::path::Path::new(&dir).join("rows.bmp"));
+        // 둘째 줄(같은 가격, 흐림)에 올림 → 밝아지고 옆에 정보 창. 줄 사이를 옮기면 창도 바뀌고, 정보 없는 줄·창 밖이면 닫힌다
+        let mid = |i: usize| with(|o| o.hover_rows.iter().find(|r| r.2 == i).map(|r| (o.size.0 / 2, (r.0 + r.1) / 2))).flatten().unwrap();
+        let (x, y) = mid(1);
+        with(|o| o.hover_at(x, y));
+        assert_eq!(with(|o| (o.hover, o.detail_pos.is_some())).unwrap(), (Some(1), true));
+        screen_shot_pair(hwnd, detail, &std::path::Path::new(&dir).join("hover.bmp"));
+        let (x, y) = mid(2);
+        with(|o| o.hover_at(x, y));
+        screen_shot_pair(hwnd, detail, &std::path::Path::new(&dir).join("hover_corrupted.bmp"));
+        let last_y = with(|o| o.items.iter().filter(|it| matches!(it.kind, Kind::Band { .. })).last().map(|it| (it.rect.top + it.rect.bottom) / 2)).flatten().unwrap();
+        with(|o| o.hover_at(x, last_y));
+        assert_eq!(with(|o| (o.hover, o.detail_pos.is_some())).unwrap(), (None, false), "정보 없는 줄");
+        with(|o| o.hover_at(x, y));
+        with(|o| o.hover_at(-5, y));
+        assert_eq!(with(|o| (o.hover, o.detail_pos.is_some())).unwrap(), (None, false), "창 밖");
+        // 글자 크기를 바꿔도 정보 창이 따라온다
+        with(|o| {
+            o.hover_at(x, y);
+            o.bump_font(0.5);
+        });
+        let (x, y) = mid(2);
+        with(|o| o.hover_at(x, y));
+        screen_shot_pair(hwnd, detail, &std::path::Path::new(&dir).join("hover_big.bmp"));
         with(|o| o.hide());
+        assert!(with(|o| o.detail_pos.is_none()).unwrap());
+    }
+
+    /// 두 창을 함께 (결과 창 + 옆 정보 창)
+    fn screen_shot_pair(a: HWND, b: HWND, path: &std::path::Path) {
+        use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        unsafe {
+            UpdateWindow(b);
+            let (mut ra, mut rb) = (std::mem::zeroed::<RECT>(), std::mem::zeroed::<RECT>());
+            GetWindowRect(a, &mut ra);
+            GetWindowRect(b, &mut rb);
+            shot_rect(a, union(ra, rb), path);
+        }
     }
 
     /// 화면에 뜬 창을 화면째 찍는다 (둘레 12px 포함) — Windows가 그리는 둥근 모서리·테두리까지
     fn screen_shot(hwnd: HWND, path: &std::path::Path) {
-        use windows_sys::Win32::Graphics::Gdi::{BitBlt, UpdateWindow, SRCCOPY};
         use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let mut wr = unsafe { std::mem::zeroed::<RECT>() };
+        unsafe { GetWindowRect(hwnd, &mut wr) };
+        shot_rect(hwnd, wr, path);
+    }
+
+    /// 화면의 wr 영역(둘레 12px 포함)을 찍는다. hwnd는 먼저 그리게 할 창
+    fn shot_rect(hwnd: HWND, wr: RECT, path: &std::path::Path) {
+        use windows_sys::Win32::Graphics::Gdi::{BitBlt, UpdateWindow, SRCCOPY};
         unsafe {
             UpdateWindow(hwnd); // 지금 그리게 (메시지 루프 없이)
             // 화면 합성 기다림: 합성 한 번이 끝날 때까지 (두 번 — 그린 판이 다음 합성에 확실히 들어가게)
             windows_sys::Win32::Graphics::Dwm::DwmFlush();
             windows_sys::Win32::Graphics::Dwm::DwmFlush();
-            let mut wr = std::mem::zeroed::<RECT>();
-            GetWindowRect(hwnd, &mut wr);
             let m = 12;
             let (x, y, w, h) = (wr.left - m, wr.top - m, wr.right - wr.left + 2 * m, wr.bottom - wr.top + 2 * m);
             let screen = GetDC(null_mut());
@@ -3062,7 +3296,7 @@ mod paint_cost {
         assert!(Overlay::create(1.0));
         let l = |a: f64, c: &str, pv: Option<f64>| Listing {
             amount: a, currency: c.into(), indexed: "2026-12-01T05:00:00Z".into(), type_line: String::new(),
-            pivot_amount: pv, pivot_ko: "카오스", pivot_cur: "chaos", currency_name: "카오스 오브".into(),
+            pivot_amount: pv, pivot_ko: "카오스", pivot_cur: "chaos", currency_name: "카오스 오브".into(), detail: None,
         };
         let r = SearchResult {
             game: Game::Poe1, label: "죄인 삼각모".into(), league: "Covens".into(), total: 128,

@@ -1032,8 +1032,12 @@ pub fn pseudo_totals(defs: &Defs, item: &ParsedItem) -> Vec<(usize, f64)> {
     let poe1 = item.game == Game::Poe1;
     let mut vals: HashMap<String, f64> = HashMap::new();
     let mut lines: Vec<HashMap<String, f64>> = Vec::new(); // 옵션 줄마다 (스탯 → 값)
-    for (key, ..) in mod_options_with(defs, item, crate::statdesc::get(item.game).as_deref()) {
+    for (key, _, _, kind) in mod_options_with(defs, item, crate::statdesc::get(item.game).as_deref()) {
         if !["mod:", "imod:", "emod:", "fmod:", "tmod:"].iter().any(|p| key.starts_with(p)) {
+            continue;
+        }
+        // POE2 룬 줄은 합치지 않는다 — 룬 옵션(rune.)으로 따로 검색하고, 룬은 갈아 끼울 수 있다 (2026-12-10)
+        if kind == "rune" {
             continue;
         }
         let sel: BTreeSet<String> = [key.clone(), base_key(&key, true), dir_key(&key, Dir::Up)].into_iter().collect();
@@ -1858,6 +1862,197 @@ pub struct Listing {
     pub pivot_cur: &'static str,
     /// 가격 화폐의 정식 이름 ('카오스 오브') — 거래소 정의에서. 모르면 짧은 이름
     pub currency_name: String,
+    /// 마우스를 올리면 보여 줄 아이템 정보 (받아 온 아이템에 보여 줄 게 없으면 None)
+    pub detail: Option<std::sync::Arc<ListingDetail>>,
+}
+
+/// 매물 정보 창의 줄 종류 (색·글꼴은 오버레이가 정한다)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetailKind {
+    /// 이름 (희귀·고유면 이름, 아니면 베이스)
+    Name,
+    /// 희귀·고유의 베이스 이름
+    Base,
+    Prop,
+    Req,
+    /// 구역 나눔
+    Sep,
+    Enchant,
+    Rune,
+    /// 룬의 '결속됨: …' 줄 (조건부 효과)
+    RuneBound,
+    Implicit,
+    Fractured,
+    Explicit,
+    Crafted,
+    Desecrated,
+    /// 타락·미확인·복제
+    Flag,
+}
+
+/// 매물 하나의 아이템 정보 — 거래소가 매물과 함께 주는 아이템 JSON에서 (따로 요청하지 않는다)
+#[derive(Debug, Default)]
+pub struct ListingDetail {
+    /// 희귀도 ('고유' · '희귀' · '마법' · '일반')
+    pub rarity: &'static str,
+    pub lines: Vec<(DetailKind, String)>,
+}
+
+/// 거래소 글의 표시 '[Evasion|회피]' → '회피', '[Physical]' → 'Physical', POE1 이름 앞 '<<set:MS>>' → 없앰
+pub fn strip_markup(s: &str) -> String {
+    let mut s = s.to_string();
+    while let (Some(a), Some(b)) = (s.find("<<"), s.find(">>")) {
+        if b < a {
+            break;
+        }
+        s.replace_range(a..b + 2, "");
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find(']') else {
+            out.push_str(&rest[open..]);
+            rest = "";
+            break;
+        };
+        let inner = &after[..close];
+        out.push_str(inner.rsplit('|').next().unwrap_or(inner));
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 속성 한 줄: displayMode 0 '이름: 값', 1 '값 이름', 3 '이름의 {0}에 값' (2는 경험치 막대 → 뺀다)
+fn prop_text(p: &Value, req: bool) -> Option<String> {
+    let name = strip_markup(p["name"].as_str()?);
+    let vals: Vec<String> = p["values"].as_array().into_iter().flatten().filter_map(|v| v[0].as_str().map(strip_markup)).collect();
+    Some(match p["displayMode"].as_u64().unwrap_or(0) {
+        2 => return None,
+        3 => vals.iter().enumerate().fold(name, |t, (i, v)| t.replace(&format!("{{{i}}}"), v)),
+        1 => format!("{} {name}", vals.join(", ")),
+        _ if vals.is_empty() => name,
+        _ if req => format!("{name} {}", vals.join(", ")), // 요구 사항은 '레벨 45'
+        _ => format!("{name}: {}", vals.join(", ")),
+    })
+}
+
+/// 거래소 아이템 JSON → 정보 줄. 인게임 툴팁 순서: 이름 / 속성 / 요구 사항·홈·아이템 레벨 / 인챈트 / 룬 / 고정 / 옵션 / 타락
+pub fn listing_detail(item: &Value) -> Option<ListingDetail> {
+    let rarity = match item["rarity"].as_str().unwrap_or("") {
+        "Unique" => "고유",
+        "Rare" => "희귀",
+        "Magic" => "마법",
+        "" => match item["frameType"].as_u64() {
+            Some(3) => "고유",
+            Some(2) => "희귀",
+            Some(1) => "마법",
+            _ => "일반",
+        },
+        _ => "일반",
+    };
+    let mut sections: Vec<Vec<(DetailKind, String)>> = Vec::new();
+    let mut head = Vec::new();
+    let name = strip_markup(item["name"].as_str().unwrap_or(""));
+    let type_line = strip_markup(item["typeLine"].as_str().unwrap_or(""));
+    if !name.is_empty() {
+        head.push((DetailKind::Name, name));
+        if !type_line.is_empty() {
+            head.push((DetailKind::Base, type_line));
+        }
+    } else if !type_line.is_empty() {
+        head.push((DetailKind::Name, type_line));
+    }
+    sections.push(head);
+    sections.push(item["properties"].as_array().into_iter().flatten().filter_map(|p| prop_text(p, false)).map(|t| (DetailKind::Prop, t)).collect());
+    let mut info = Vec::new();
+    let reqs: Vec<String> = item["requirements"].as_array().into_iter().flatten().filter_map(|p| prop_text(p, true)).collect();
+    if !reqs.is_empty() {
+        info.push((DetailKind::Req, format!("요구 사항: {}", reqs.join(", "))));
+    }
+    if let Some(s) = sockets_text(item) {
+        info.push((DetailKind::Req, s));
+    }
+    if let Some(l) = item["ilvl"].as_u64().filter(|l| *l > 0) {
+        info.push((DetailKind::Req, format!("아이템 레벨: {l}")));
+    }
+    sections.push(info);
+    let mods = |key: &str| -> Vec<String> {
+        item[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m.as_str().or_else(|| m["description"].as_str()))
+            .flat_map(|t| t.lines().map(strip_markup).collect::<Vec<_>>())
+            .collect()
+    };
+    sections.push(mods("enchantMods").into_iter().map(|t| (DetailKind::Enchant, t)).collect());
+    sections.push(
+        mods("runeMods")
+            .into_iter()
+            .map(|t| (if t.contains("결속됨:") { DetailKind::RuneBound } else { DetailKind::Rune }, t))
+            .collect(),
+    );
+    let mut implicit: Vec<(DetailKind, String)> =
+        item["grantedSkills"].as_array().into_iter().flatten().filter_map(|p| prop_text(p, false)).map(|t| (DetailKind::Implicit, t)).collect();
+    implicit.extend(mods("implicitMods").into_iter().map(|t| (DetailKind::Implicit, t)));
+    sections.push(implicit);
+    let mut explicit = Vec::new();
+    for (key, kind) in [
+        ("fracturedMods", DetailKind::Fractured),
+        ("explicitMods", DetailKind::Explicit),
+        ("desecratedMods", DetailKind::Desecrated),
+        ("craftedMods", DetailKind::Crafted),
+    ] {
+        explicit.extend(mods(key).into_iter().map(|t| (kind, t)));
+    }
+    sections.push(explicit);
+    let mut flags = Vec::new();
+    if item["identified"].as_bool() == Some(false) {
+        flags.push((DetailKind::Flag, "미확인".to_string()));
+    }
+    if item["duplicated"].as_bool() == Some(true) {
+        flags.push((DetailKind::Flag, "복제".to_string()));
+    }
+    if item["corrupted"].as_bool() == Some(true) {
+        flags.push((DetailKind::Flag, "타락".to_string()));
+    }
+    sections.push(flags);
+    let mut lines = Vec::new();
+    for s in sections.into_iter().filter(|s| !s.is_empty()) {
+        if !lines.is_empty() {
+            lines.push((DetailKind::Sep, String::new()));
+        }
+        lines.extend(s);
+    }
+    (!lines.is_empty()).then_some(ListingDetail { rarity, lines })
+}
+
+/// 홈: POE1은 색 글자와 연결('홈: R-G-B B'), POE2는 개수와 박힌 룬('홈 2개: 정신 룬, 빙하 룬')
+fn sockets_text(item: &Value) -> Option<String> {
+    let sockets = item["sockets"].as_array().filter(|s| !s.is_empty())?;
+    if sockets.iter().any(|s| s["sColour"].is_string()) {
+        let mut groups: Vec<(u64, Vec<&str>)> = Vec::new();
+        for s in sockets {
+            let g = s["group"].as_u64().unwrap_or(0);
+            let c = s["sColour"].as_str().unwrap_or("?");
+            match groups.last_mut() {
+                Some((last, v)) if *last == g => v.push(c),
+                _ => groups.push((g, vec![c])),
+            }
+        }
+        return Some(format!("홈: {}", groups.iter().map(|(_, v)| v.join("-")).collect::<Vec<_>>().join(" ")));
+    }
+    let socketed: Vec<String> =
+        item["socketedItems"].as_array().into_iter().flatten().filter_map(|s| s["typeLine"].as_str()).map(strip_markup).collect();
+    let empty = sockets.len().saturating_sub(socketed.len());
+    let mut parts = socketed;
+    if empty > 0 {
+        parts.push(format!("빈 홈 {empty}"));
+    }
+    Some(format!("홈 {}개: {}", sockets.len(), parts.join(", ")))
 }
 
 fn currency_ko(c: &str) -> &str {
@@ -2320,6 +2515,7 @@ fn fetch(http: &Http, game: Game, qid: &str, ids: &[String]) -> Result<Vec<Listi
                 pivot_ko: "",
                 pivot_cur: "",
                 currency_name: String::new(),
+                detail: listing_detail(&row["item"]).map(std::sync::Arc::new),
             });
         }
     }
@@ -3788,6 +3984,8 @@ mod live_pseudo {
 mod live_query {
     use super::*;
 
+    static DUMPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
     #[test]
     #[ignore]
     fn live_query() {
@@ -3839,6 +4037,11 @@ mod live_query {
                     continue;
                 }
             };
+            // DUMP=파일: 받은 매물 원본을 그대로 남긴다 (여러 검색이면 뒤에 번호)
+            if let Ok(p) = std::env::var("DUMP") {
+                let n = DUMPED.fetch_add(1, Ordering::Relaxed);
+                let _ = std::fs::write(format!("{p}.{n}.json"), serde_json::to_string_pretty(&data).unwrap());
+            }
             for row in data["result"].as_array().into_iter().flatten() {
                 let it = &row["item"];
                 println!("  ■ {} {}", it["name"].as_str().unwrap_or(""), it["typeLine"].as_str().unwrap_or(""));
@@ -4101,5 +4304,70 @@ mod dir_tests {
         let mut f = json!({"id": "x", "value": {"min": 45.0}});
         apply_dir(&mut f, line, Dir::Any, Some(true));
         assert!(f.get("value").is_none());
+    }
+}
+
+/// 매물 정보 창 줄: 실제 POE2 매물 3개 (2026-12-10 받은 것, 아이콘·id·판매자 뺌) + 손으로 만든 POE1 매물 (옛 형식: 옵션이 글자)
+#[cfg(test)]
+pub(crate) mod listing_info {
+    use super::*;
+
+    pub(crate) const SAMPLE: &str = include_str!("search/listing_sample.json");
+
+    fn texts(d: &ListingDetail) -> Vec<String> {
+        d.lines.iter().map(|(k, t)| format!("{k:?} {t}")).collect()
+    }
+
+    #[test]
+    fn poe2_sample() {
+        let v: Value = serde_json::from_str(SAMPLE).unwrap();
+        let d = listing_detail(&v["result"][0]["item"]).unwrap();
+        let t = texts(&d);
+        assert_eq!(d.rarity, "희귀");
+        assert_eq!(&t[..2], ["Name 혼백 가죽모", "Base 쪽모이 조끼"]);
+        for want in [
+            "Prop 갑옷",
+            "Prop 회피: 492",
+            "Req 요구 사항: 레벨 45, 72 민첩",
+            "Req 홈 2개: 정신 룬, 빙하 룬",
+            "Req 아이템 레벨: 48",
+            "Rune 마나 최대치 +30",
+            "Rune 냉기 저항 +14%",
+            "RuneBound 결속됨: 생명력 최대치 +40",
+            "Explicit 회피 +136",
+            "Explicit 기절 한계치 +109",
+        ] {
+            assert!(t.iter().any(|x| x == want), "{want} 없음: {t:#?}");
+        }
+        assert!(!t.iter().any(|x| x.contains('[')), "표시가 남음: {t:#?}");
+        // 구역 사이에만 나눔 줄, 끝에는 없다
+        assert_ne!(d.lines.last().unwrap().0, DetailKind::Sep);
+        // 두 번째는 타락
+        let d = listing_detail(&v["result"][1]["item"]).unwrap();
+        assert_eq!(d.lines.last().unwrap(), &(DetailKind::Flag, "타락".to_string()));
+        // 세 번째: 퀄리티, 여러 표시가 섞인 룬 줄
+        let t = texts(&listing_detail(&v["result"][2]["item"]).unwrap());
+        assert!(t.iter().any(|x| x == "Prop 퀄리티: +6%"), "{t:#?}");
+        assert!(t.iter().any(|x| x == "Rune 방어도, 회피, 에너지 보호막 16% 증가"), "{t:#?}");
+    }
+
+    #[test]
+    fn poe1_old_format() {
+        let item = serde_json::json!({
+            "frameType": 3, "name": "<<set:MS>><<set:M>><<set:S>>죽음의 뿔", "typeLine": "죄인 삼각모",
+            "properties": [{"name": "방어도", "values": [["120", 1]], "displayMode": 0}, {"name": "경험치", "values": [["1/2", 0]], "displayMode": 2},
+                           {"name": "{0} 확률로 막기", "values": [["25%", 0]], "displayMode": 3}],
+            "sockets": [{"group": 0, "sColour": "R"}, {"group": 0, "sColour": "G"}, {"group": 1, "sColour": "B"}],
+            "implicitMods": ["화염 저항 +10%"], "explicitMods": ["생명력 최대치 +80"], "craftedMods": ["마나 최대치 +20"],
+            "corrupted": true, "identified": true,
+        });
+        let t = texts(&listing_detail(&item).unwrap());
+        assert_eq!(&t[..2], ["Name 죽음의 뿔", "Base 죄인 삼각모"]);
+        for want in ["Prop 방어도: 120", "Prop 25% 확률로 막기", "Req 홈: R-G B", "Implicit 화염 저항 +10%", "Explicit 생명력 최대치 +80", "Crafted 마나 최대치 +20", "Flag 타락"] {
+            assert!(t.iter().any(|x| x == want), "{want} 없음: {t:#?}");
+        }
+        assert!(!t.iter().any(|x| x.contains("경험치")), "{t:#?}");
+        // 보여 줄 게 없으면 None (ui_real의 흉내 매물)
+        assert!(listing_detail(&serde_json::json!({"typeLine": ""})).is_none());
     }
 }
