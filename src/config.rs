@@ -1,5 +1,7 @@
 //! config.json — 실행 폴더의 설정 파일. 없는 키는 기본값을 쓴다.
 //! 아직 쓰지 않는 키도 지우지 않는다: 읽은 내용을 통째로 들고 있다가 그대로 저장한다.
+//! 파일이 없으면 처음 켤 때 기본값으로 만든다 — 손으로 고칠 설정(mouse_button 등)이 처음부터 보이게
+//! ('config.json이 자동 생성 안 된다' 제보, 2026-12-10. 전에는 설정을 처음 바꿀 때에야 생겼다)
 
 use serde_json::{json, Map, Value};
 
@@ -64,11 +66,53 @@ impl Config {
     /// 값을 바꾸고 바로 저장한다 (글자 크기, 리그). 들여쓰기 2칸, 한글 그대로.
     pub fn set(&mut self, key: &str, value: Value) {
         self.data.insert(key.to_string(), value);
-        if let Ok(text) = serde_json::to_string_pretty(&Value::Object(self.data.clone())) {
-            let tmp = path().with_extension("json.tmp");
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, path());
-            }
+        self.save_to(&path());
+    }
+
+    /// 프로그램을 켤 때 (main): config.json이 없으면 지금 값(= 기본값)으로 만든다. 있으면(못 읽는 파일이어도) 그대로 둔다.
+    /// 만들었으면 true
+    pub fn create_if_missing(&self) -> bool {
+        self.create_if_missing_at(&path())
+    }
+
+    fn create_if_missing_at(&self, p: &std::path::Path) -> bool {
+        if p.exists() {
+            return false;
         }
+        self.save_to(p)
+    }
+
+    /// 임시 파일에 쓴 뒤 바꿔 끼운다 (쓰다 끊겨도 반쪽 파일이 남지 않게). 썼으면 true
+    fn save_to(&self, p: &std::path::Path) -> bool {
+        let Ok(text) = serde_json::to_string_pretty(&Value::Object(self.data.clone())) else { return false };
+        let tmp = p.with_extension("json.tmp");
+        std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, p).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 없으면 기본값으로 만들고, 있으면(고친 값·깨진 파일) 건드리지 않는다
+    #[test]
+    fn create_if_missing() {
+        let dir = std::env::temp_dir().join(format!("poemarket_cfg_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("config.json");
+        let _ = std::fs::remove_file(&p);
+        let cfg = Config { data: defaults() };
+        assert!(cfg.create_if_missing_at(&p));
+        let made: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(made["mouse_button"], "mouse4");
+        assert_eq!(made.as_object().unwrap().len(), defaults().len());
+        assert!(!dir.join("config.json.tmp").exists());
+        std::fs::write(&p, "{\"mouse_button\": \"mouse5\"}").unwrap();
+        assert!(!cfg.create_if_missing_at(&p));
+        assert!(std::fs::read_to_string(&p).unwrap().contains("mouse5"));
+        std::fs::write(&p, "깨진 파일").unwrap();
+        assert!(!cfg.create_if_missing_at(&p));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "깨진 파일");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
