@@ -336,6 +336,7 @@ fn start_settings(main: HWND) {
     let Some(game) = watcher::foreground_game().map(|(_, g)| g) else { return };
     let target = main as isize;
     let pos = cursor();
+    overlay::remember_game_cursor(); // 시세·옵션 창처럼 창 위에서도 게임 커서로 (없으면 기본 화살표)
     let _ = std::thread::Builder::new().name("settings".into()).spawn(move || {
         let Some(e) = ENGINE.get() else { return };
         let list = e.league_list(game);
