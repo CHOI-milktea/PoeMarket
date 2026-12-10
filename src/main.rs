@@ -661,9 +661,12 @@ fn main() {
         return;
     }
     util::main_thread_priority(); // 창·알림 처리가 게임 때문에 밀리지 않게 (util 참고)
-    let cfg = Config::load();
-    if cfg.create_if_missing() {
-        log!("config.json이 없어 기본값으로 만들었습니다");
+    let mut cfg = Config::load();
+    match cfg.prepare() {
+        config::Prepared::Created => log!("config.json이 없어 기본값으로 만들었습니다"),
+        config::Prepared::Filled(keys) => log!("config.json에 새 설정을 기본값으로 더했습니다: {}", keys.join(", ")),
+        config::Prepared::Failed => log!("config.json을 쓰지 못했습니다 (기본값으로 실행)"),
+        config::Prepared::Unchanged | config::Prepared::Broken => {}
     }
     let eng = engine::Engine::new(&cfg, app_dir().clone(), true);
     eng.start();
