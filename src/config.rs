@@ -26,6 +26,7 @@ fn defaults() -> Map<String, Value> {
         "search_status": "securable",
         "rank_by_ingame_rate": true,
         "price_pool": 10,
+        "browser_site": "kakao",
     });
     match v {
         Value::Object(m) => m,

@@ -113,6 +113,7 @@ Path of Exile 1·2 **한글 클라이언트**용 시세 확인 오버레이입�
 | `search_status` | `"securable"` | 거래소 매물 조건: `securable` 즉시 구입 / `online` 직접 거래 / `available` 둘 다 / `any` 전체 |
 | `rank_by_ingame_rate` | `true` | 매물 가격을 인게임 시세로 환산해 다시 정렬 |
 | `price_pool` | `10` | 다시 정렬할 때 받아 볼 매물 수 |
+| `browser_site` | `"kakao"` | **브라우저에서 열기**로 열 거래소: `kakao` 카카오 거래소 / `global` 국제 거래소(스팀·GGG 계정). 검색 결과는 어느 쪽이든 같습니다 |
 | `league_poe1`, `league_poe2` | (자동) | 리그 창에서 고른 리그 |
 
 ## 업데이트

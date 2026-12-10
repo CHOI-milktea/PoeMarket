@@ -116,6 +116,7 @@ impl Engine {
             result_count: num("result_count", 10),
             rank: cfg.bool("rank_by_ingame_rate"),
             price_pool: num("price_pool", 10),
+            global_site: cfg.str("browser_site") == "global",
         };
         Arc::new(Engine {
             http,
@@ -493,7 +494,7 @@ impl Engine {
         let (defs, league, _) =
             self.search_defs(item.game).ok_or_else(|| NetError::Other("검색 정의 데이터 준비 중 — 잠시 후 다시".into()))?;
         let (query, _) = checked_query(&defs, item, selected, &self.search_cfg.status)?;
-        Ok(query_url(item.game, &league, &query))
+        Ok(query_url(item.game, &league, &query, self.search_cfg.global_site))
     }
 
     #[allow(dead_code)]

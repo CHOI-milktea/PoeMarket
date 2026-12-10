@@ -2562,18 +2562,29 @@ fn q_param(query: &Value) -> String {
     out
 }
 
-/// 검색 id 없이 쿼리째 여는 거래소 주소 (거래소 페이지가 ?q=를 읽어 그 조건으로 검색한다)
-pub fn query_url(game: Game, league: &str, query: &Value) -> String {
+/// 국제 거래소 (스팀·GGG 계정). 매물은 카카오 거래소와 같고 주소·로그인만 다르다
+pub const GLOBAL_BASE: &str = "https://www.pathofexile.com";
+
+/// 검색 id 없이 쿼리째 여는 거래소 주소 (거래소 페이지가 ?q=를 읽어 그 조건으로 검색한다).
+/// global: 국제 거래소로 (설정 browser_site = "global") — POE2는 늘 'poe2/' 경로
+pub fn query_url(game: Game, league: &str, query: &Value, global: bool) -> String {
     let lg = quote(league);
     let q = q_param(query);
+    let base = if global { GLOBAL_BASE } else { BASE };
     if game == Game::Poe1 {
-        return format!("{BASE}/trade/search/{lg}?q={q}");
+        return format!("{base}/trade/search/{lg}?q={q}");
     }
-    let realm = if POE2_REALM.load(Ordering::Relaxed) == 1 { "poe2/" } else { "" };
-    format!("{BASE}/trade2/search/{realm}{lg}?q={q}")
+    let realm = if global || POE2_REALM.load(Ordering::Relaxed) == 1 { "poe2/" } else { "" };
+    format!("{base}/trade2/search/{realm}{lg}?q={q}")
 }
 
-pub fn web_url(game: Game, league: &str, qid: &str) -> String {
+/// 「브라우저에서 열기」 주소. 카카오는 검색 id로 연다.
+/// 국제 거래소는 쿼리째 연다 — 카카오 검색 id는 서버 번호가 아니라 쿼리를 gzip으로 눌러 담은 카카오 방식이라
+/// ('H4sI…', 2026-12-10 확인) 국제 거래소의 짧은 검색 id와 다르다
+pub fn web_url(game: Game, league: &str, qid: &str, query: &Value, global: bool) -> String {
+    if global {
+        return query_url(game, league, query, true);
+    }
     let lg = quote(league);
     if game == Game::Poe1 {
         return format!("{BASE}/trade/search/{lg}/{qid}");
@@ -2621,6 +2632,9 @@ pub struct SearchConfig {
     pub result_count: usize,
     pub rank: bool,
     pub price_pool: usize,
+    /// 「브라우저에서 열기」를 국제 거래소로 (설정 browser_site = "global") — 카카오 계정이 없는 스팀 사용자.
+    /// 검색 자체는 늘 카카오 거래소 API로 한다 (로그인 없이 되고 매물이 같다)
+    pub global_site: bool,
 }
 
 /// 고른 옵션으로 검색 → 결과.
@@ -2729,7 +2743,7 @@ pub fn run_search(
         league: league.to_string(),
         total,
         listings,
-        web_url: web_url(item.game, league, &qid),
+        web_url: web_url(item.game, league, &qid, &query, cfg.global_site),
         note: info.note,
         status_text: status_text(status),
         criteria: info.criteria,
@@ -2744,6 +2758,20 @@ pub fn key(game: Game) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 「브라우저에서 열기」: 카카오는 검색 id, 국제는 쿼리째 (?q=) — POE2 국제는 늘 poe2/
+    #[test]
+    fn browser_site_urls() {
+        let q = json!({"query": {"status": {"option": "securable"}}, "sort": {"price": "asc"}});
+        let qid = "H4sIabc";
+        assert_eq!(web_url(Game::Poe1, "Standard", qid, &q, false), "https://poe.kakaogames.com/trade/search/Standard/H4sIabc");
+        let g1 = web_url(Game::Poe1, "Standard", qid, &q, true);
+        assert!(g1.starts_with("https://www.pathofexile.com/trade/search/Standard?q={"), "{g1}");
+        let g2 = web_url(Game::Poe2, "Forbidden Rites", qid, &q, true);
+        assert!(g2.starts_with("https://www.pathofexile.com/trade2/search/poe2/Forbidden%20Rites?q={"), "{g2}");
+        assert!(!g2.contains(qid));
+        assert!(g2.contains("securable"));
+    }
 
     #[test]
     fn ranges_and_tiers() {
