@@ -4540,3 +4540,155 @@ pub(crate) mod listing_info {
         assert!(listing_detail(&serde_json::json!({"typeLine": ""})).is_none());
     }
 }
+
+/// 옵션을 다 붙인 시험 아이템으로 실제 앱 흐름(파서 → 접사 묶기 → 검색 조건)을 점검한다 (2026-12-12).
+/// 게임의 옵션 표에서 베이스마다 붙을 수 있는 접두·접미 옵션을 모두 붙인 고급 복사 문구를 만들고(client::mods_dump),
+/// 접사마다 그것만 골라 검색 조건을 만들어 거래소 번호를 정답(스탯 이름으로 계산한 번호)과 맞대 본다.
+/// 아이템 맥락에서만 갈리는 것(무기·방어구의 '(특정)' 번호, 지도 옵션 후보 …)까지 잡는다.
+///
+/// `CACHE_DIR=… POE2_GGPK=… CMP_DIR=<결과 폴더> [CLASSES=TowerShield,Targe (아이템 종류 Id)] cargo test --profile fast affix_items -- --ignored --nocapture`
+/// 결과: CMP_DIR/affix_{게임}.txt (요약·문제 목록), CMP_DIR/affix_items/{이름표}.txt (만든 아이템 문구)
+#[cfg(test)]
+mod affix {
+    use super::*;
+    use crate::cache::Cache;
+    use std::collections::BTreeMap;
+    use std::fmt::Write as _;
+
+    #[test]
+    #[ignore]
+    fn affix_items() {
+        let (Ok(cache_dir), Ok(out_dir), Ok(ggpk)) = (std::env::var("CACHE_DIR"), std::env::var("CMP_DIR"), std::env::var("POE2_GGPK")) else { return };
+        let game = Game::Poe2;
+        let ggpk = std::path::Path::new(&ggpk);
+        let out_dir = std::path::PathBuf::from(out_dir);
+        let classes_env = std::env::var("CLASSES").unwrap_or_else(|_| "TowerShield,CrestShield,Targe,Buckler".into());
+        let classes: Vec<&str> = classes_env.split(',').map(str::trim).collect();
+        let cache = Cache::new(std::path::PathBuf::from(cache_dir));
+        let defs = Defs::load(None, &cache, game, None).expect("정의");
+        let data = crate::client::extract(ggpk, game).unwrap();
+        let labels = crate::labels::Labels::with_client(&data.labels);
+        crate::statdesc::install(game, crate::statdesc::StatDesc::new(data.stats));
+        let items = match crate::client::mods_dump::affix_items(ggpk, game, &classes, &labels) {
+            Ok(i) => i,
+            Err(e) => {
+                let all = crate::client::table_pairs(ggpk, game, "itemclasses.datc64").unwrap();
+                panic!("{e} — 아이템 종류 Id: {}", all.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(", "));
+            }
+        };
+        let section_defs = |sec: &str| &defs.stats[sec];
+        let _ = std::fs::create_dir_all(out_dir.join("affix_items"));
+        let mut rep = String::new();
+        let mut summary = String::new();
+        for it_src in &items {
+            std::fs::write(out_dir.join("affix_items").join(format!("{}.txt", it_src.label)), &it_src.text).unwrap();
+            let _ = writeln!(rep, "\n===== {} (옵션 {}개, 못 붙임 {}개)", it_src.label, it_src.mods.len(), it_src.skipped.len());
+            let it = match crate::item::parse_with(&it_src.text, game, &labels) {
+                Ok(i) => i,
+                Err(e) => {
+                    let _ = writeln!(rep, "  파싱 실패: {e:?}");
+                    continue;
+                }
+            };
+            let (groups, _) = split_flags(&defs, &it, crate::statdesc::get(game).as_deref());
+            let n_explicit = it_src.mods.iter().filter(|m| m.section == "explicit").count();
+            if groups.len() != n_explicit {
+                let _ = writeln!(rep, "  접사 묶음 수가 다름: 앱 {} / 붙인 것 {n_explicit}", groups.len());
+            }
+            let cat = item_category(&defs, &it).map(|c| c.0).unwrap_or_else(|| "없음".into());
+            let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for m in &it_src.mods {
+                let sec = m.section;
+                let explicit = section_defs(sec);
+                let sel: BTreeSet<String> = m.sel.iter().cloned().collect();
+                let (q, info) = build_query(&defs, &it, &sel, "securable", Variant::Auto);
+                let filters: Vec<&Value> = q["query"]["stats"].as_array().into_iter().flatten().flat_map(|g| g["filters"].as_array().into_iter().flatten()).collect();
+                let prefix = format!("{sec}.stat_");
+                let got: BTreeSet<u32> = filters.iter().filter_map(|f| f["id"].as_str()?.strip_prefix(prefix.as_str())?.parse().ok()).collect();
+                let want: BTreeSet<u32> = m.expect.iter().copied().collect();
+                let in_trade = |n: u32| explicit.text_of.contains_key(&format!("{sec}.stat_{n}"));
+                let missing_trade: Vec<u32> = want.iter().copied().filter(|&n| !in_trade(n)).collect();
+                // 앱이 읽은 줄 (선택 키가 가리키는 것)
+                let read: Vec<String> = m
+                    .sel
+                    .iter()
+                    .flat_map(|k| {
+                        let (p, i) = k.split_once(':').unwrap();
+                        let i: usize = i.parse().unwrap();
+                        match p {
+                            "mod" => groups.get(i).cloned().unwrap_or_default(),
+                            "emod" => it.enchant_mods.get(i).cloned().into_iter().collect(),
+                            _ => it.tagged_mods.get(i).map(|t| t.1.clone()).into_iter().collect(),
+                        }
+                    })
+                    .collect();
+                let kind = if read != m.lines {
+                    "줄 묶음 다름"
+                } else if !info.unmatched.is_empty() {
+                    if missing_trade.is_empty() { "못 이음" } else { "거래소에 없음" }
+                } else if want.iter().filter(|&&n| in_trade(n)).all(|n| got.contains(n))
+                    && got.iter().all(|n| want.contains(n) || want.iter().any(|w| explicit.text_of.get(&format!("{sec}.stat_{w}")) == explicit.text_of.get(&format!("{sec}.stat_{n}"))))
+                {
+                    // 정답 밖 번호는 거래소 문구가 정답과 같은 것만 ('정신력 #' 번호 둘 → '둘 중 하나' 묶음, 의도한 동작)
+                    // 값: 스탯 하나·숫자 하나인 옵션은 기준값이 표시 범위 안인가
+                    let v = filters.first().and_then(|f| f["value"]["min"].as_f64().or_else(|| f["value"]["max"].as_f64())).map(f64::abs);
+                    match (m.range, v) {
+                        (Some((a, b)), Some(v)) if filters.len() == 1 && (v < a.abs().min(b.abs()) - 1e-6 || v > a.abs().max(b.abs()) + 1e-6) => "값 범위 밖",
+                        _ if !missing_trade.is_empty() => "일부 거래소에 없음",
+                        _ => "맞음",
+                    }
+                } else if got.iter().any(|n| want.contains(n)) {
+                    "후보 섞임"
+                } else {
+                    "다른 번호"
+                };
+                *counts.entry(kind).or_default() += 1;
+                if kind != "맞음" {
+                    let _ = writeln!(
+                        rep,
+                        "  [{kind}] {} {} 「{}」 정답 {sec} {:?}{} / 앱 {:?} {}{}",
+                        m.kind,
+                        m.id,
+                        m.lines.join(" / "),
+                        want,
+                        if missing_trade.is_empty() { String::new() } else { format!(" (거래소에 없음 {missing_trade:?})") },
+                        got,
+                        filters.first().map(|f| f["value"].to_string()).unwrap_or_default(),
+                        if info.unmatched.is_empty() { String::new() } else { format!(" 못 이음 {:?}", info.unmatched) },
+                    );
+                }
+            }
+            // 옵션을 다 고른 검색 조건도 만들어지는가
+            let all: BTreeSet<String> = it_src.mods.iter().flat_map(|m| m.sel.iter().cloned()).collect();
+            let (q, info) = build_query(&defs, &it, &all, "securable", Variant::Auto);
+            let n_filters: usize = q["query"]["stats"].as_array().into_iter().flatten().map(|g| g["filters"].as_array().map_or(0, Vec::len)).sum();
+            let _ = writeln!(summary, "{:40} 종류 {cat:16} 옵션 {:3} {:?} | 다 고름: 조건 {n_filters}, 못 이음 {}", it_src.label, it_src.mods.len(), counts, info.unmatched.len());
+            let mut why: BTreeMap<String, usize> = BTreeMap::new();
+            for (_, e) in &it_src.skipped {
+                *why.entry(e.split_whitespace().take(2).collect::<Vec<_>>().join(" ")).or_default() += 1;
+            }
+            let _ = writeln!(rep, "  못 붙인 까닭 {why:?}");
+            rep += &it_src.pools;
+            // 붙는 옵션 요약: 접두·접미마다 묶음(계층 수, 첫 줄)
+            for kind in ["접두", "접미"] {
+                let mut fam: Vec<(String, usize, String)> = Vec::new();
+                for m in it_src.mods.iter().filter(|m| m.kind == kind) {
+                    match fam.iter_mut().find(|f| f.0 == m.family && f.2 == m.lines.join(" / ").chars().filter(|c| !c.is_ascii_digit()).collect::<String>()) {
+                        Some(f) => f.1 += 1,
+                        None => fam.push((m.family.clone(), 1, m.lines.join(" / ").chars().filter(|c| !c.is_ascii_digit()).collect())),
+                    }
+                }
+                let _ = writeln!(rep, "  {kind} {}종:", fam.len());
+                for (f, n, l) in &fam {
+                    let _ = writeln!(rep, "    {f} ×{n}  {}", l.replace("(-)", "").replace("()", ""));
+                }
+            }
+            for (id, e) in it_src.skipped.iter().filter(|s| !s.1.starts_with("문구 없음")).take(20) {
+                let _ = writeln!(rep, "    {id}: {e}");
+            }
+        }
+        let file = out_dir.join("affix_poe2.txt");
+        std::fs::write(&file, format!("{summary}\n{rep}")).unwrap();
+        println!("{summary}\n결과: {}", file.display());
+    }
+}

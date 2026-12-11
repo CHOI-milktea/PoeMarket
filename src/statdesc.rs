@@ -418,9 +418,10 @@ pub fn parse_csd(text: &str) -> Vec<Desc> {
     out
 }
 
-/// `parse_csd`와 같되 항목마다 스탯 이름들도 (점검 시험용: 옵션 표의 스탯 이름으로 문장을 찾을 때)
+/// `parse_csd`와 같되 항목마다 스탯 이름들과 한글 문장마다 값 변환 규칙 원문('negate 1 divide_by_one_hundred 2')도
+/// (점검 시험용: 옵션 표의 스탯 이름으로 문장을 찾고, 시험 아이템의 줄을 게임처럼 만들 때)
 #[cfg(test)]
-pub fn parse_csd_named(text: &str) -> Vec<(Vec<String>, Desc)> {
+pub fn parse_csd_named(text: &str) -> Vec<(Vec<String>, Desc, Vec<String>)> {
     let mut out = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0;
@@ -441,7 +442,20 @@ pub fn parse_csd_named(text: &str) -> Vec<(Vec<String>, Desc)> {
         if let Some(d) = parse_block(block) {
             let mut head = block[0].split_whitespace();
             let n: usize = head.next().and_then(|x| x.parse().ok()).unwrap_or(0);
-            out.push((head.take(n).map(str::to_string).collect(), d));
+            // 한글 문장 차례 그대로 (parse_lines가 건너뛰는 줄은 똑같이 건너뛴다)
+            let k = block.iter().position(|l| l.trim() == "lang \"Korean\"").unwrap_or(0);
+            let count: usize = block.get(k + 1).and_then(|l| l.trim().parse().ok()).unwrap_or(0);
+            let handlers = block
+                .iter()
+                .skip(k + 2)
+                .take(count)
+                .take_while(|raw| !raw.trim_start().starts_with("lang "))
+                .filter_map(|raw| {
+                    let (a, b) = (raw.find('"')?, raw.rfind('"')?);
+                    (b > a && !trade_form(&raw[a + 1..b]).trim().is_empty()).then(|| raw[b + 1..].trim().to_string())
+                })
+                .collect();
+            out.push((head.take(n).map(str::to_string).collect(), d, handlers));
         }
         i = end;
     }

@@ -1007,4 +1007,4 @@ mod split_cache {
 }
 
 #[cfg(test)]
-mod mods_dump;
+pub(crate) mod mods_dump;
