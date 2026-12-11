@@ -506,6 +506,29 @@ pub(crate) fn combine_hits(calc: Option<Hit>, text: Option<Hit>) -> Option<Hit> 
     }
 }
 
+type Matched = (String, String, bool, bool, Option<f64>, Vec<(String, bool, Option<f64>)>);
+
+/// 지도 아이템이 아니면 「지도에서 …」 후보를 뺀다. 지도 옵션도 게임에서는 '지도에서' 없이 같은 문장으로 보여
+/// 계산 번호가 둘을 같이 내놓는다 ('발견하는 아이템 희귀도 #% 증가' ↔ '지도에서 발견하는 아이템 희귀도 #% 증가',
+/// POE2 1.0.0 기준 이것 하나). 남겨 두면 '둘 중 하나'로 걸려 접두·접미 희귀도를 합치지 못한다 (2026-12-12).
+/// 후보가 하나는 남게 하고, 지도·경로석·서판은 그대로 둔다
+fn drop_map_alts(defs: &Defs, item: &ParsedItem, section: &str, matched: &mut [Matched]) {
+    let Some(t) = defs.stats.get(section) else { return };
+    if item.map_tier.is_some() || item_category(defs, item).is_some_and(|c| c.0.starts_with("map")) {
+        return;
+    }
+    let map_only = |sid: &str| t.text_of.get(sid).is_some_and(|x| x.starts_with("지도에서 "));
+    for m in matched.iter_mut().filter(|m| !m.5.is_empty()) {
+        let mut all: Vec<(String, bool, Option<f64>)> = std::iter::once((m.0.clone(), m.3, m.4)).chain(m.5.drain(..)).collect();
+        if all.iter().any(|a| !map_only(&a.0)) {
+            all.retain(|a| !map_only(&a.0));
+        }
+        let first = all.remove(0);
+        (m.0, m.3, m.4) = first;
+        m.5 = all;
+    }
+}
+
 /// 옵션 줄들 → ([(스탯 id, 표시 텍스트, 로컬 여부, 부호 뒤집힘, 정해진 값)], 사전에 없는 줄들).
 /// 스탯 한 개가 여러 줄인 경우(시타델 고정 속성 등)가 있어 길게부터 묶어 대조한다.
 #[allow(clippy::type_complexity)]
@@ -1013,10 +1036,65 @@ pub fn mod_options(defs: &Defs, item: &ParsedItem) -> Vec<(String, String, bool,
     let mut out = mod_options_with(defs, item, crate::statdesc::get(item.game).as_deref());
     // 유사 옵션 (합계): 아이템 옵션 다음, 표식·용병·분류 못 한 옵션 앞에
     let at = out.iter().position(|o| matches!(o.3, "flag" | "merc_skill" | "merc_support" | "unknown")).unwrap_or(out.len());
-    let rows: Vec<_> =
-        pseudo_totals(defs, item).into_iter().map(|(i, t)| (format!("pseudo:{i}"), format!("(유사) {}", crate::pseudo::RULES[i].label(t)), false, "pseudo")).collect();
-    out.splice(at..at, rows);
+    let sums = sum_rows(defs, item, crate::statdesc::get(item.game).as_deref()).into_iter().map(|(n, label)| (format!("sum:{n}"), label, false, "sum"));
+    let pseudo = pseudo_totals(defs, item).into_iter().map(|(i, t)| (format!("pseudo:{i}"), format!("(유사) {}", crate::pseudo::RULES[i].label(t)), false, "pseudo"));
+    out.splice(at..at, sums.chain(pseudo).collect::<Vec<_>>());
     out
+}
+
+/// 합쳐지는 옵션 (2026-12-12 사용자 요청): 서로 다른 접사(혼합 옵션 '주문 피해 증가 + 마나'와 단일 옵션, 접두·접미
+/// 희귀도)에 나뉘어 붙어 게임이 한 줄로 합쳐 보여 주는 스탯. 거래소도 합친 값 하나로 갖고 있다.
+/// 접사 줄은 그대로 두고 합계 줄을 하나 더 보여 준다 — 사용자가 어느 쪽을 원할지 모른다.
+/// 옵션 표(mods_dump)에서 같이 붙을 수 있는 것으로 뽑은 것 중 사용자가 고른 스탯만
+/// (방어 %·마나·생명력은 속성 줄·유사 옵션이 맡는다). 두 게임이 같은 번호를 쓴다
+const SUM_STATS: [&str; 6] = [
+    "stat_2974417149", // 주문 피해 #% 증가
+    "stat_586295982",  // 주문 피해 #% 증폭 (마법봉)
+    "stat_2886964002", // 주문 피해 #% 증폭 (지팡이)
+    "stat_803737631",  // 정확도 +#
+    "stat_691932474",  // 정확도 +# (무기 자체)
+    "stat_3917489142", // 발견하는 아이템 희귀도 #% 증가
+];
+
+/// 거래소 조건 id('explicit.stat_123')의 스탯 부분 ('stat_123')
+fn stat_part(id: &str) -> &str {
+    id.split_once('.').map_or(id, |x| x.1)
+}
+
+/// (스탯 번호, 옵션 창 문구): 이 아이템에서 두 접사 이상에 걸친 SUM_STATS.
+/// 문구는 지금 수치를 더한 한 줄 ('주문 피해 24% 증가' + '주문 피해 50% 증가' → '주문 피해 74% 증가').
+/// 고유 아이템은 만들지 않는다 (옵션이 정해져 있어 접사 줄로 충분)
+fn sum_rows(defs: &Defs, item: &ParsedItem, sd: Option<&StatDesc>) -> Vec<(String, String)> {
+    if item.rarity == "고유" {
+        return Vec::new();
+    }
+    let en = (!defs.en_stats.is_empty()).then_some(&defs.en_stats);
+    let (groups, _) = split_flags(defs, item, sd);
+    let mut found: Vec<(&str, Vec<String>)> = Vec::new(); // (스탯, 접사마다 그 줄)
+    for g in &groups {
+        let (mut matched, _) = match_mods(defs, "explicit", g, &item.prop_labels, Variant::Auto, sd, en);
+        drop_map_alts(defs, item, "explicit", &mut matched);
+        for (sid, text, _, _, _, alts) in matched {
+            let Some(stat) = SUM_STATS.iter().find(|s| stat_part(&sid) == **s) else { continue };
+            if !alts.is_empty() {
+                continue;
+            }
+            match found.iter_mut().find(|f| f.0 == *stat) {
+                Some(f) => f.1.push(strip_ranges(&text)),
+                None => found.push((stat, vec![strip_ranges(&text)])),
+            }
+        }
+    }
+    let first = |s: &str| numbers(s).first().and_then(|&(a, b)| s[a..b].parse::<f64>().ok());
+    found
+        .into_iter()
+        .filter(|f| f.1.len() >= 2)
+        .filter_map(|(stat, lines)| {
+            let total: f64 = lines.iter().map(|l| first(l)).sum::<Option<f64>>()?;
+            let (a, b) = *numbers(&lines[0]).first()?;
+            Some((stat.trim_start_matches("stat_").to_string(), format!("{}{}{}", &lines[0][..a], short_g(total), &lines[0][b..])))
+        })
+        .collect()
 }
 
 /// 유사 옵션 합계 (규칙 번호, 합계) — 아이템에 그 합계에 들어가는 옵션이 하나라도 있는 것만.
@@ -1653,7 +1731,9 @@ pub fn build_query_with(
 
     // 아이템이 가진 개별 옵션 (고른 것만). 키 앞머리 → (스탯 구역, 아이템의 목록, 이름)
     let enchants = enchant_groups(defs, item, sd);
-    let mut picked: Vec<(&str, Vec<String>, &str, &String)> = Vec::new(); // (구역, 줄들, 이름, 옵션 키)
+    let mut picked: Vec<(&str, Vec<String>, &str, &String, Option<String>)> = Vec::new(); // (구역, 줄들, 이름, 옵션 키, 이 스탯만)
+    // 고른 합계 줄의 스탯: 접사 줄을 같이 골라도 그 스탯은 합계 줄 하나로만 건다 (두 번 더하지 않게)
+    let sum_sel: HashSet<String> = selected.iter().filter_map(|k| k.strip_prefix("sum:")).map(|n| format!("stat_{n}")).collect();
     let dirs = dirs_of(selected);
     let bases = bases_of(selected);
     for key in selected {
@@ -1662,33 +1742,39 @@ pub fn build_query_with(
         match prefix {
             "mod" => {
                 if let Some(g) = groups.get(i) {
-                    picked.push(("explicit", g.clone(), "옵션", key));
+                    picked.push(("explicit", g.clone(), "옵션", key, None));
                 }
             }
             // 한 '{ 고정 속성 부여 }' 블록은 줄바꿈으로 이어져 온다 → 줄로 나눠 대조
             "emod" => {
                 if let Some(l) = enchants.get(i) {
-                    picked.push(("enchant", l.split('\n').map(str::to_string).collect(), "인챈트", key));
+                    picked.push(("enchant", l.split('\n').map(str::to_string).collect(), "인챈트", key, None));
                 }
             }
             "imod" => {
                 if let Some(l) = item.implicit_mods.get(i) {
-                    picked.push(("implicit", l.split('\n').map(str::to_string).collect(), "고정 속성", key));
+                    picked.push(("implicit", l.split('\n').map(str::to_string).collect(), "고정 속성", key, None));
                 }
             }
             "fmod" => {
                 if let Some(l) = item.fractured_mods.get(i) {
-                    picked.push(("fractured", l.split('\n').map(str::to_string).collect(), "분열 속성", key));
+                    picked.push(("fractured", l.split('\n').map(str::to_string).collect(), "분열 속성", key, None));
                 }
             }
             "tmod" => {
                 if let Some((tag, l)) = item.tagged_mods.get(i).filter(|(tag, _)| defs.stats.contains_key(tag)) {
-                    picked.push((tag.as_str(), vec![l.clone()], tag_kind(tag).1, key));
+                    picked.push((tag.as_str(), vec![l.clone()], tag_kind(tag).1, key, None));
+                }
+            }
+            // 합계 줄: 모든 접사에서 이 스탯 줄만
+            "sum" => {
+                for g in &groups {
+                    picked.push(("explicit", g.clone(), "옵션", key, Some(format!("stat_{i}"))));
                 }
             }
             "skill" => {
                 if let Some(l) = loose_skill.get(i) {
-                    picked.push(("skill", vec![l.clone()], "옵션", key));
+                    picked.push(("skill", vec![l.clone()], "옵션", key, None));
                 }
             }
             _ => {}
@@ -1701,12 +1787,15 @@ pub fn build_query_with(
         let mut merged: Vec<(Value, &str, Vec<String>)> = Vec::new(); // (조건, 이름, 문구들)
         // 같은 게임 문장의 스탯이 여럿이라 하나로 못 고른 것: (조건들, 대표 조건, 이름, 문구) → '이 중 하나라도'
         let mut any_of: Vec<(Vec<Value>, Value, &str, String)> = Vec::new();
-        for (section, group, label, key) in &picked {
+        for (section, group, label, key, only) in &picked {
             let dir = dirs.get(key.as_str()).copied();
             // 기준값: 고유는 늘 현재값, 그 밖엔 옵션 창에서 고른 것 (없으면 mod_filter의 규칙)
             let current = if item.rarity == "고유" { Some(true) } else { bases.get(key.as_str()).copied() };
-            let (matched, missed) = match_mods(defs, section, group, &item.prop_labels, variant, sd, en);
-            info.unmatched.extend(missed.iter().map(|l| format!("{label}: {}", strip_ranges(l))));
+            let (mut matched, missed) = match_mods(defs, section, group, &item.prop_labels, variant, sd, en);
+            drop_map_alts(defs, item, section, &mut matched);
+            if only.is_none() {
+                info.unmatched.extend(missed.iter().map(|l| format!("{label}: {}", strip_ranges(l))));
+            }
             info.used_local |= matched.iter().any(|m| m.2);
             for (sid, text, _, negated, value, alts) in matched {
                 // 숫자 없는 줄('항상 점화 유발')은 문구 틀이 정한 값으로 (그 외는 줄의 숫자로)
@@ -1721,6 +1810,11 @@ pub fn build_query_with(
                     }
                     f
                 };
+                // 합계 줄은 그 스탯만, 접사 줄은 고른 합계 줄의 스탯을 뺀다
+                let covered = alts.is_empty() && *section == "explicit" && sum_sel.contains(stat_part(&sid));
+                if only.as_ref().map_or(covered, |o| stat_part(&sid) != o || !alts.is_empty()) {
+                    continue;
+                }
                 let f = with_dir(filter_of(&sid, negated, value));
                 if !alts.is_empty() {
                     let fs = std::iter::once(f.clone()).chain(alts.iter().map(|a| with_dir(filter_of(&a.0, a.1, a.2)))).collect();
@@ -3530,8 +3624,18 @@ mod dump {
                 println!("  옵션 {} 「{}」 {}{}", m.0, m.1, m.3, if m.2 { " ✔기본 체크" } else { "" });
             }
             let sel: BTreeSet<String> = default_selection(&defs, &it).into_iter().chain(mods.iter().map(|m| m.0.clone())).collect();
-            let (q, info) = build_query_with(&defs, &it, &sel, "securable", Variant::Auto, Some(&sd), en.as_ref());
+            let (q, info) = build_query_with(&defs, &it, &sel, "securable", Variant::Auto, Some(&sd), en.as_ref().or(Some(&defs.en_stats)));
             println!("조건 {:?}\n못찾음 {:?}\nstats {}", info.criteria, info.unmatched, q["query"]["stats"]);
+            // 합쳐지는 옵션 줄 (앱의 옵션 목록 그대로): 합계 줄만 / 접사 줄과 함께 고른 조건
+            for m in mod_options(&defs, &it).iter().filter(|m| m.3 == "sum") {
+                println!("  합계 줄 {} 「{}」", m.0, m.1);
+                let only: BTreeSet<String> = default_selection(&defs, &it).into_iter().chain([m.0.clone()]).collect();
+                let (q1, i1) = build_query(&defs, &it, &only, "securable", Variant::Auto);
+                let mut both = sel.clone();
+                both.insert(m.0.clone());
+                let (_, i2) = build_query(&defs, &it, &both, "securable", Variant::Auto);
+                println!("    합계만 {:?} {}\n    접사 줄과 함께 {:?}", i1.criteria, q1["query"]["stats"], i2.criteria);
+            }
             // 옵션 창 조건 칸 (DIRS=1이면 방향을 하나씩 돌려 본 쿼리도). 실제 앱처럼 전역 문구 틀로
             if std::env::var("DIRS").is_ok() {
                 let again = crate::client::extract(std::path::Path::new(&std::env::var(ggpk_env).unwrap()), game).unwrap();

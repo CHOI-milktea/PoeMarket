@@ -1753,6 +1753,7 @@ impl Overlay {
                 "tagged" => ("기타 옵션", FG),
                 "unknown" => ("분류 못 한 옵션 (검색 안 함)", DIM),
                 "fractured" => ("아이템 옵션", FRACTURED),
+                "sum" => ("합쳐지는 옵션 (합계)", FG),
                 "pseudo" => ("유사 옵션 (합계)", FG),
                 "flag" => ("아이템 표식", FG),
                 "merc_skill" => ("용병 스킬", FG),
