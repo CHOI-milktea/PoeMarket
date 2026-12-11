@@ -409,6 +409,36 @@ pub fn parse_csd(text: &str) -> Vec<Desc> {
     out
 }
 
+/// `parse_csd`와 같되 항목마다 스탯 이름들도 (점검 시험용: 옵션 표의 스탯 이름으로 문장을 찾을 때)
+#[cfg(test)]
+pub fn parse_csd_named(text: &str) -> Vec<(Vec<String>, Desc)> {
+    let mut out = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        if !lines[i].trim_start().starts_with("description") {
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        while end < lines.len() {
+            let t = lines[end].trim_start();
+            if t.starts_with("description") || t.starts_with("no_description") || t.starts_with("include") {
+                break;
+            }
+            end += 1;
+        }
+        let block = &lines[i + 1..end];
+        if let Some(d) = parse_block(block) {
+            let mut head = block[0].split_whitespace();
+            let n: usize = head.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+            out.push((head.take(n).map(str::to_string).collect(), d));
+        }
+        i = end;
+    }
+    out
+}
+
 /// 항목 하나: 첫 줄 '스탯 수 스탯1 스탯2 …', 그다음 영어 구역(개수 줄 + 문장 줄), 'lang "Korean"' 구역
 fn parse_block(block: &[&str]) -> Option<Desc> {
     let mut head = block.first()?.split_whitespace();

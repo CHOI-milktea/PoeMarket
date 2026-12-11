@@ -3504,10 +3504,14 @@ mod dump {
             let data = crate::client::extract(std::path::Path::new(&std::env::var(ggpk_env).unwrap()), game).unwrap();
             let labels = crate::labels::Labels::with_client(&data.labels);
             let sd = crate::statdesc::StatDesc::new(data.stats);
-            let en = std::env::var("EN_STATS").ok().map(|d| {
-                let v: Value = serde_json::from_slice(&std::fs::read(std::path::Path::new(&d).join(en_file)).unwrap()).unwrap();
-                crate::defs::en_tables(&v["result"].to_string())
-            });
+            // 영어 사전: EN_STATS 폴더가 있으면 그것, 없으면 캐시의 정의에 같이 있는 것
+            let en = std::env::var("EN_STATS")
+                .ok()
+                .map(|d| {
+                    let v: Value = serde_json::from_slice(&std::fs::read(std::path::Path::new(&d).join(en_file)).unwrap()).unwrap();
+                    crate::defs::en_tables(&v["result"].to_string())
+                })
+                ;
             let it = crate::item::parse_with(&text, game, &labels).unwrap();
             println!("\n===== {path}");
             println!("mod_groups {:?}", it.mod_groups);
@@ -3693,6 +3697,9 @@ mod coverage {
                     }
                 }
                 let reached_text: HashSet<&str> = reached.iter().filter_map(|s| t.text_of.get(s).map(String::as_str)).collect();
+                // 거래소에 영어 문구가 같은 번호가 둘 있기도 하다 (effect_·indexable_ 따위 — 한글 번역만 조금 다르다)
+                let reached_en: HashSet<&str> =
+                    reached.iter().filter_map(|s| et.and_then(|et| et.text_of.get(s)).map(String::as_str)).collect();
                 let mut ids: Vec<(&String, &String)> = t.text_of.iter().collect();
                 ids.sort();
                 // 원인별: 같은 문구 다른 번호로 닿음 / 선택지형(id|N) / 영어 사전에 없음 / 게임에 영어 문장 있음(대조 실패) / 게임 문구 틀에 없음
@@ -3706,16 +3713,29 @@ mod coverage {
                         continue;
                     }
                     let en_text = et.and_then(|et| et.text_of.get(*sid));
+                    // 게임 문구 틀에 없는 옵션: 복사한 줄이 거래소 한글 문구와 같으면 그대로 이어진다 → 거래소 문구에 수를 넣어 한 번 더
+                    let direct = || {
+                        let g = render(text);
+                        [false, true].iter().any(|&local| {
+                            lookup_stat(t, &g, local, None, Some(&sd))
+                                .is_some_and(|h| h.sid == **sid || t.text_of.get(&h.sid).is_some_and(|x| x == *text))
+                        })
+                    };
                     let why = if sid.contains('|') {
-                        "a 선택지형(id|N)"
+                        // 선택지형은 문구에 수가 없다 (할당 반발, 군 주얼 인챈트 …) — 거래소 문구 그대로 넣어 본다
+                        if direct() { "a 선택지형(id|N) — 거래소 문구 그대로면 닿음" } else { "a2 선택지형(id|N) — 안 닿음" }
                     } else if reached_text.contains(text.as_str()) {
                         "b 같은 한글 문구의 다른 번호로 닿음"
+                    } else if en_text.is_some_and(|e| reached_en.contains(e.as_str())) {
+                        "b2 같은 영어 문구의 다른 번호로 닿음"
                     } else if en_text.is_none() {
                         "e 영어 사전에 없음"
                     } else if en_lines.contains(&loose_nums(en_text.unwrap())) {
                         "c 게임에 영어 문장 있음 (대조 실패)"
+                    } else if direct() {
+                        "d 게임 문구 틀에 없음 — 거래소 문구 그대로면 닿음"
                     } else {
-                        "d 게임 문구 틀에 없음"
+                        "f 게임 문구 틀에 없음 — 거래소 문구 그대로도 안 닿음"
                     };
                     by.entry(why).or_default().push(format!("{sid}  「{text}」  en「{}」", en_text.map(String::as_str).unwrap_or("-")));
                 }
@@ -3724,11 +3744,11 @@ mod coverage {
                 summary.push(format!(
                     "  {section}: 전체 {total} (선택지형 {options_total}) · 닿음 {} · 못 닿음 {miss} [{}]",
                     total - miss,
-                    by.iter().map(|(k, v)| format!("{} {}", &k[2..], v.len())).collect::<Vec<_>>().join(", ")
+                    by.iter().map(|(k, v)| format!("{} {}", k.split_once(' ').map_or(*k, |x| x.1), v.len())).collect::<Vec<_>>().join(", ")
                 ));
                 let _ = writeln!(rep, "\n-- 구역 {section}");
                 for (why, list) in &by {
-                    let _ = writeln!(rep, "  [{}] {}개", &why[2..], list.len());
+                    let _ = writeln!(rep, "  [{}] {}개", why.split_once(' ').map_or(*why, |x| x.1), list.len());
                     for x in list.iter().take(400) {
                         let _ = writeln!(rep, "    {x}");
                     }
@@ -3772,7 +3792,8 @@ mod coverage {
 }
 
 /// 줄 하나가 어떻게 이어지는지 단계별로 찍는다 (잘못된 연결 추적용)
-/// `CACHE_DIR=… EN_STATS=… POE2_GGPK=… GAME=poe2 SECTION=explicit LINE='경험치 획득 5% 증가' cargo test --release why_line -- --ignored --nocapture`
+/// `CACHE_DIR=… POE2_GGPK=… GAME=poe2 SECTION=explicit LINE='경험치 획득 5% 증가' cargo test --profile fast why_line -- --ignored --nocapture`
+/// (영어 사전은 캐시의 정의에 같이 있다)
 #[cfg(test)]
 mod why {
     use super::*;
@@ -3784,14 +3805,12 @@ mod why {
         let (Ok(cache_dir), Ok(line)) = (std::env::var("CACHE_DIR"), std::env::var("LINE")) else { return };
         let game = if std::env::var("GAME").as_deref() == Ok("poe1") { Game::Poe1 } else { Game::Poe2 };
         let section = std::env::var("SECTION").unwrap_or_else(|_| "explicit".into());
-        let (ggpk_env, en_file) = if game == Game::Poe2 { ("POE2_GGPK", "trade2.json") } else { ("POE1_GGPK", "trade.json") };
+        let ggpk_env = if game == Game::Poe2 { "POE2_GGPK" } else { "POE1_GGPK" };
         let cache = Cache::new(std::path::PathBuf::from(cache_dir));
         let defs = Defs::load(None, &cache, game, None).unwrap();
         let sd = crate::statdesc::StatDesc::new(crate::client::extract(std::path::Path::new(&std::env::var(ggpk_env).unwrap()), game).unwrap().stats);
-        let v: Value = serde_json::from_slice(&std::fs::read(std::path::Path::new(&std::env::var("EN_STATS").unwrap()).join(en_file)).unwrap()).unwrap();
-        let en = crate::defs::en_tables(&v["result"].to_string());
         let t = &defs.stats[&section];
-        let et = &en[&section];
+        let et = &defs.en_stats[&section];
         println!("줄 「{line}」 구역 {section}");
         println!("글자 그대로: {:?}", lookup_exact(t, &line, false, None));
         for (c, neg, val) in sd.candidates(&strip_ranges(&line)) {
