@@ -38,7 +38,7 @@ pub struct Line(
 );
 
 /// 항목 하나: 한글 문장들·대표 문장 번호, 영어 문장들·대표 문장 번호, 로컬 스탯인지(첫 스탯 이름이 local_),
-/// 스탯 수, 거래소 번호(스탯 이름들로 계산, `trade_number`. 0이면 없음).
+/// 스탯 수, 거래소 번호(스탯 이름들로 계산, `trade_number`. 0이면 없음), 지도 스탯인지(첫 스탯 이름이 map_).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Desc(
     pub Vec<Line>,
@@ -48,6 +48,7 @@ pub struct Desc(
     #[serde(default)] pub bool,
     #[serde(default)] pub usize,
     #[serde(default)] pub u32,
+    #[serde(default)] pub bool,
 );
 
 /// MurmurHash2 (32비트)
@@ -94,6 +95,8 @@ pub fn trade_number(stats: &[&str]) -> u32 {
 
 pub struct StatDesc {
     descs: Vec<Desc>,
+    /// 지도 스탯(map_…)의 거래소 번호 — 지도가 아닌 아이템에서 계산 번호 후보를 거를 때
+    map_numbers: std::collections::HashSet<u32>,
     /// 뼈대(숫자·부호를 지운 꼴) → (항목, 문장)
     index: HashMap<String, Vec<(u32, u16)>>,
 }
@@ -109,7 +112,13 @@ impl StatDesc {
                 }
             }
         }
-        StatDesc { descs, index }
+        let map_numbers = descs.iter().filter(|d| d.7 && d.6 != 0).map(|d| d.6).collect();
+        StatDesc { descs, index, map_numbers }
+    }
+
+    /// 거래소 번호가 지도 스탯의 것인가
+    pub fn is_map_number(&self, n: u32) -> bool {
+        self.map_numbers.contains(&n)
     }
 
     pub fn len(&self) -> usize {
@@ -445,11 +454,12 @@ fn parse_block(block: &[&str]) -> Option<Desc> {
     let n_stats: usize = head.next()?.parse().ok()?;
     let names: Vec<&str> = head.take(n_stats).collect();
     let local = names.first().is_some_and(|s| s.starts_with("local_"));
+    let map = names.first().is_some_and(|s| s.starts_with("map_"));
     let number = if names.len() == n_stats && n_stats > 0 { trade_number(&names) } else { 0 };
     let k = block.iter().position(|l| l.trim() == "lang \"Korean\"")?;
     let (ko, ko_canon) = parse_lines(&block[k + 1..], n_stats)?;
     let (en, en_canon) = parse_lines(&block[1..], n_stats).unwrap_or_default();
-    Some(Desc(ko, ko_canon, en, en_canon, local, n_stats, number))
+    Some(Desc(ko, ko_canon, en, en_canon, local, n_stats, number, map))
 }
 
 /// 개수 줄 다음 그만큼의 문장 줄 → (문장들, 대표 문장 번호)

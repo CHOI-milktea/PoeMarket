@@ -46,7 +46,9 @@ pub fn strip_ranges(text: &str) -> String {
     out.into_iter().collect()
 }
 
-const DEFENCE_WORDS: [&str; 3] = ["방어도", "회피", "에너지 보호막"];
+// 방패의 '막기 확률 #% 증가'도 '(특정)' — 방패 속성 줄 '막기 확률'로 가린다 (2026-12-12 시험 아이템 점검에서 발견:
+// 전역 번호로 걸려 방패 막기 옵션이 엉뚱한 스탯으로 검색됐다)
+const DEFENCE_WORDS: [&str; 4] = ["방어도", "회피", "에너지 보호막", "막기 확률"];
 const WEAPON_PROP: &str = "초당 공격 횟수"; // 무기에만 나타나는 속성
 
 /// 이 옵션의 '(특정)' 변형이 이 아이템에 적용되는지.
@@ -508,16 +510,21 @@ pub(crate) fn combine_hits(calc: Option<Hit>, text: Option<Hit>) -> Option<Hit> 
 
 type Matched = (String, String, bool, bool, Option<f64>, Vec<(String, bool, Option<f64>)>);
 
-/// 지도 아이템이 아니면 「지도에서 …」 후보를 뺀다. 지도 옵션도 게임에서는 '지도에서' 없이 같은 문장으로 보여
-/// 계산 번호가 둘을 같이 내놓는다 ('발견하는 아이템 희귀도 #% 증가' ↔ '지도에서 발견하는 아이템 희귀도 #% 증가',
-/// POE2 1.0.0 기준 이것 하나). 남겨 두면 '둘 중 하나'로 걸려 접두·접미 희귀도를 합치지 못한다 (2026-12-12).
+/// 지도 아이템이 아니면 지도 스탯 후보를 뺀다. 지도 옵션도 게임에서는 같은 문장으로 보여 계산 번호가 둘을
+/// 같이 내놓는다 ('발견하는 아이템 희귀도 #% 증가' ↔ 거래소 '지도에서 발견하는 아이템 희귀도 #% 증가',
+/// '모든 저항 최대치 +#%' ↔ 거래소 '플레이어 저항 최대치 #%' = map_additional_player_maximum_resistances_%).
+/// 남겨 두면 '둘 중 하나'로 걸려 엉뚱한 매물이 섞이고 합계도 못 낸다 (2026-12-12).
+/// 지도 스탯 = 문구 틀의 첫 스탯 이름이 map_ (캐시가 예전 것이면 거래소 문구가 '지도에서 '로 시작하는 것만).
 /// 후보가 하나는 남게 하고, 지도·경로석·서판은 그대로 둔다
-fn drop_map_alts(defs: &Defs, item: &ParsedItem, section: &str, matched: &mut [Matched]) {
+fn drop_map_alts(defs: &Defs, item: &ParsedItem, section: &str, sd: Option<&StatDesc>, matched: &mut [Matched]) {
     let Some(t) = defs.stats.get(section) else { return };
     if item.map_tier.is_some() || item_category(defs, item).is_some_and(|c| c.0.starts_with("map")) {
         return;
     }
-    let map_only = |sid: &str| t.text_of.get(sid).is_some_and(|x| x.starts_with("지도에서 "));
+    let map_only = |sid: &str| {
+        t.text_of.get(sid).is_some_and(|x| x.starts_with("지도에서 "))
+            || sd.is_some_and(|sd| sid.rsplit_once(".stat_").and_then(|(_, n)| n.parse().ok()).is_some_and(|n| sd.is_map_number(n)))
+    };
     for m in matched.iter_mut().filter(|m| !m.5.is_empty()) {
         let mut all: Vec<(String, bool, Option<f64>)> = std::iter::once((m.0.clone(), m.3, m.4)).chain(m.5.drain(..)).collect();
         if all.iter().any(|a| !map_only(&a.0)) {
@@ -1073,7 +1080,7 @@ fn sum_rows(defs: &Defs, item: &ParsedItem, sd: Option<&StatDesc>) -> Vec<(Strin
     let mut found: Vec<(&str, Vec<String>)> = Vec::new(); // (스탯, 접사마다 그 줄)
     for g in &groups {
         let (mut matched, _) = match_mods(defs, "explicit", g, &item.prop_labels, Variant::Auto, sd, en);
-        drop_map_alts(defs, item, "explicit", &mut matched);
+        drop_map_alts(defs, item, "explicit", sd, &mut matched);
         for (sid, text, _, _, _, alts) in matched {
             let Some(stat) = SUM_STATS.iter().find(|s| stat_part(&sid) == **s) else { continue };
             if !alts.is_empty() {
@@ -1792,7 +1799,7 @@ pub fn build_query_with(
             // 기준값: 고유는 늘 현재값, 그 밖엔 옵션 창에서 고른 것 (없으면 mod_filter의 규칙)
             let current = if item.rarity == "고유" { Some(true) } else { bases.get(key.as_str()).copied() };
             let (mut matched, missed) = match_mods(defs, section, group, &item.prop_labels, variant, sd, en);
-            drop_map_alts(defs, item, section, &mut matched);
+            drop_map_alts(defs, item, section, sd, &mut matched);
             if only.is_none() {
                 info.unmatched.extend(missed.iter().map(|l| format!("{label}: {}", strip_ranges(l))));
             }

@@ -29,7 +29,8 @@ use crate::watcher::Game;
 const OLD_FILE: &str = "client_cache.json";
 /// 캐시 형식 번호. 담는 것이 바뀌면 올린다 → 예전 캐시는 한 번 다시 뽑는다.
 /// 11: 클립보드 문구 id 추가 (중첩 개수·두 번 타락·부여된·삿된·흔적·인챈트 머리말 …) — 한 번 다시 뽑아 게임 원문을 쓴다
-const VERSION: u64 = 11;
+/// 12: 옵션 문구 틀 항목에 '지도 스탯인지' 추가 (지도 아닌 아이템에서 지도 번호 후보를 거른다)
+const VERSION: u64 = 12;
 
 /// 게임별 캐시 파일 이름. 한 게임을 읽을 때 다른 게임 것까지 읽지 않게 나눈다 (메모리·시간)
 pub fn file_name(game: Game) -> String {

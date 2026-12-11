@@ -110,7 +110,7 @@ impl Default for Labels {
             spirit: v(&["정신력"]),
             props: v(&[
                 "방어도", "회피", "에너지 보호막", "초당 공격 횟수", "물리 피해", "무기 범위", "치명타 확률",
-                "치명타 명중 확률", "재장전 시간",
+                "치명타 명중 확률", "재장전 시간", "막기 확률",
             ]),
             item_classes: HashMap::new(),
         }
@@ -118,7 +118,7 @@ impl Default for Labels {
 }
 
 /// 게임 데이터에서 가져올 ClientStrings id (client.rs가 이것만 골라 캐시에 둔다)
-pub const CLIENT_IDS: [&str; 41] = [
+pub const CLIENT_IDS: [&str; 42] = [
     "ItemPopupCorrupted",
     "ItemPopupDoubleCorrupted",
     "ItemPopupImbued",
@@ -148,6 +148,7 @@ pub const CLIENT_IDS: [&str; 41] = [
     "ItemDisplayWeaponCriticalStrikeChance",
     "ItemDisplayWeaponRange",
     "ItemDisplayWeaponReloadTime",
+    "ItemDisplayShieldBlockChance",
     "ItemDisplayArmourArmour",
     "ItemDisplayArmourEvasionRating",
     "ItemDisplayArmourEnergyShield",
@@ -262,6 +263,7 @@ impl Labels {
             "ItemDisplayWeaponRange",
             "ItemDisplayWeaponCriticalStrikeChance",
             "ItemDisplayWeaponReloadTime",
+            "ItemDisplayShieldBlockChance",
         ] {
             if let Some(s) = get(id) {
                 add(&mut l.props, s);
