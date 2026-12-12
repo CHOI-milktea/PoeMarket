@@ -561,28 +561,40 @@ fn match_mods(
     let mut i = 0;
     while i < lines.len() {
         let mut matched = false;
-        for len in (1..=3.min(lines.len() - i)).rev() {
-            let cand = lines[i..i + len].join("\n");
-            // 번호는 계산한 것이 먼저 (문구 틀 항목이 없으면 영어 대응표 → 한글 문구 틀·기존 대조)
-            let calc = sd.and_then(|sd| lookup_calc(t, &cand, use_local, props, sd, en));
-            let text = match (sd, en) {
-                (Some(sd), Some(en)) => lookup_en(t, en, &cand, use_local, props, sd),
-                _ => None,
-            }
-            .or_else(|| lookup_stat(t, &cand, use_local, props, sd));
-            let mut found = combine_hits(calc, text);
-            if let Some(h) = found.as_mut() {
-                add_dup_alts(t, h);
-            }
-            if let Some(h) = found {
-                if !seen.contains(&h.sid) {
-                    seen.insert(h.sid.clone());
-                    out.push((h.sid, lines[i].clone(), h.local, h.negated, h.value, h.alts));
-                }
-                // 이미 건 스탯과 같은 줄도 대조는 된 것 — 못 찾은 줄로 치지 않는다
-                i += len;
-                matched = true;
+        // 카카오 사전으로 먼저 줄 전체를 대조하고, 어느 길이로도 못 이었을 때만 국제 사전 번호로 한 번 더 (계산만) —
+        // 카카오로 이어지는 줄에 국제 사전에만 있는 후보가 끼어들어 되던 검색이 깨지지 않게 (2026-12-13)
+        let passes: &[Option<&StatTables>] = if en.is_some() { &[None, en] } else { &[None] };
+        for (pass, &intl) in passes.iter().enumerate() {
+            if matched {
                 break;
+            }
+            for len in (1..=3.min(lines.len() - i)).rev() {
+                let cand = lines[i..i + len].join("\n");
+                // 번호는 계산한 것이 먼저 (문구 틀 항목이 없으면 영어 대응표 → 한글 문구 틀·기존 대조)
+                let calc = sd.and_then(|sd| lookup_calc(t, &cand, use_local, props, sd, intl));
+                let text = if pass > 0 {
+                    None // 문구 대조는 카카오 사전 번호만 내므로 첫 번째에서 이미 해 봤다
+                } else {
+                    match (sd, en) {
+                        (Some(sd), Some(en)) => lookup_en(t, en, &cand, use_local, props, sd),
+                        _ => None,
+                    }
+                    .or_else(|| lookup_stat(t, &cand, use_local, props, sd))
+                };
+                let mut found = combine_hits(calc, text);
+                if let Some(h) = found.as_mut() {
+                    add_dup_alts(t, h);
+                }
+                if let Some(h) = found {
+                    if !seen.contains(&h.sid) {
+                        seen.insert(h.sid.clone());
+                        out.push((h.sid, lines[i].clone(), h.local, h.negated, h.value, h.alts));
+                    }
+                    // 이미 건 스탯과 같은 줄도 대조는 된 것 — 못 찾은 줄로 치지 않는다
+                    i += len;
+                    matched = true;
+                    break;
+                }
             }
         }
         if !matched {
