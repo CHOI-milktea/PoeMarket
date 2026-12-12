@@ -25,6 +25,11 @@ pub fn now() -> f64 {
     t
 }
 
+/// 거래소가 응답하지 않을 때(연결 실패·시간 초과·5xx) 보여 줄 말 — 프로그램 탓으로 보이지 않게
+const TRADE_DOWN_MSG: &str = "거래소 응답 없음 — 카카오 거래소 점검·장애이거나 인터넷 연결 문제입니다. 잠시 후 다시 시도해 주세요";
+/// 거래소 요청 하나를 기다리는 최대 시간(초). 평소 검색·조회는 1~2초
+const TRADE_TIMEOUT: u64 = 5;
+
 #[derive(Debug)]
 pub enum NetError {
     /// 쿼리 자체가 거부됨 (400, 예: 등록 형식과 다른 아이템 이름)
@@ -248,11 +253,22 @@ impl Http {
         }
     }
 
+    /// 거래소 요청 보내기: 연결 실패·시간 초과·5xx면 '거래소 응답 없음'으로 알린다
+    fn trade_send(&self, req: ureq::Request, body: Option<&Value>) -> Result<Resp, NetError> {
+        match self.send(req, body) {
+            Ok(r) if r.status >= 500 => {
+                Err(NetError::Other(format!("{TRADE_DOWN_MSG} (응답 {})", r.status)))
+            }
+            Err(NetError::Other(m)) if m.starts_with("통신 실패") => Err(NetError::Other(TRADE_DOWN_MSG.into())),
+            r => r,
+        }
+    }
+
     /// 거래소 GET (제한 지킴)
     pub fn trade_get(&self, path: &str) -> Result<Value, NetError> {
         let b = bucket(path);
         self.limiter.wait(b);
-        let resp = self.send(self.trade_req("GET", path, 8), None)?;
+        let resp = self.trade_send(self.trade_req("GET", path, TRADE_TIMEOUT), None)?;
         self.limiter.observe(b, &resp);
         Self::check(resp)
     }
@@ -262,7 +278,7 @@ impl Http {
     pub fn trade_post_raw(&self, path: &str, body: &Value) -> Result<Resp, NetError> {
         let b = bucket(path);
         self.limiter.wait(b);
-        let resp = self.send(self.trade_req("POST", path, 8), Some(body))?;
+        let resp = self.trade_send(self.trade_req("POST", path, TRADE_TIMEOUT), Some(body))?;
         self.limiter.observe(b, &resp);
         Ok(resp)
     }
