@@ -102,6 +102,8 @@ pub struct ParsedItem {
     pub energy_shield: Option<f64>,
     /// POE2 셉터 등 '정신력: 169' — 베이스와 정신력 옵션이 다 반영된 값
     pub spirit: Option<f64>,
+    /// 위에서 따로 읽지 않은 속성 줄 (이름, 처음 나오는 수) — 경로석 '무리 규모: +9% (augmented)' 같은 보상 합계
+    pub other_props: Vec<(String, f64)>,
     pub quality: u32,
     pub corrupted: bool,
     /// 두 번 타락 (corrupted도 참)
@@ -343,6 +345,7 @@ pub fn parse_with(text: &str, game: Game, l: &Labels) -> Result<ParsedItem, Unsu
         evasion: None,
         energy_shield: None,
         spirit: None,
+        other_props: Vec::new(),
         quality: 0,
         corrupted: false,
         twice_corrupted: false,
@@ -408,11 +411,11 @@ pub fn parse_with(text: &str, game: Game, l: &Labels) -> Result<ParsedItem, Unsu
         }
     }
 
-    // 지도 티어: 베이스 이름 '지도 (16등급)'  — re.search(r"지도 \((\d+)등급\)")
+    // 지도 티어: 베이스 이름 '지도 (16등급)', POE2 1.0 '경로석 (1등급)'
     for line in &name_lines {
         let mut rest = line.as_str();
-        while let Some(pos) = rest.find("지도 (") {
-            rest = &rest[pos + "지도 (".len()..];
+        while let Some((pos, open)) = ["지도 (", "경로석 ("].iter().filter_map(|p| rest.find(p).map(|i| (i, p.len()))).min() {
+            rest = &rest[pos + open..];
             let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
             if !digits.is_empty() && rest[digits.len()..].starts_with("등급)") {
                 item.map_tier = digits.parse().ok();
@@ -644,7 +647,11 @@ pub fn parse_with(text: &str, game: Game, l: &Labels) -> Result<ParsedItem, Unsu
                         item.quality = v;
                     }
                 }
-                _ => {}
+                _ => {
+                    if let Some(v) = first_number(value) {
+                        item.other_props.push((label.to_string(), v));
+                    }
+                }
             }
         }
     }

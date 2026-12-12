@@ -194,12 +194,15 @@ fn direction_word(text: &str) -> &'static str {
 /// 않고 모두 alts로 함께 낸다 ('이동 방해 면역', 지도용/장비용 '플라스크 충전량'처럼 게임 문장이 같은 다른 스탯 —
 /// 쿼리는 그중 하나라도). 대표는 뒤집지 않은 문장인 항목 (조건 설명에 쓰인다).
 /// 못 찾으면 None (게임이 조립하는 문장 '결속됨: …'·'스킬 부여: …' 등은 문구 틀 항목이 없다 → 부르는 쪽이 문구 대조로).
+/// `intl`: 같은 구역의 국제 거래소 사전 — 카카오 사전이 패치 뒤 늦게 채워질 때 국제 사전에 있는 번호도 쓴다
+/// (번호는 두 거래소가 같다. 그런 조건은 QueryInfo.intl_only로 알려 카카오 페이지 열기만 막는다 — 2026-12-12)
 pub(crate) fn lookup_calc(
     t: &StatTables,
     text: &str,
     use_local: bool,
     props: Option<&BTreeSet<String>>,
     sd: &StatDesc,
+    intl: Option<&StatTables>,
 ) -> Option<Hit> {
     if t.section.is_empty() {
         return None;
@@ -214,7 +217,7 @@ pub(crate) fn lookup_calc(
             continue;
         }
         let sid = format!("{}.stat_{}", t.section, desc.6);
-        if !t.text_of.contains_key(&sid) {
+        if !t.text_of.contains_key(&sid) && !intl.is_some_and(|e| e.text_of.contains_key(&sid)) {
             continue; // 거래소에서 찾을 수 없는 스탯 (지난 콘텐츠 등)
         }
         let me = &desc.0[v as usize];
@@ -561,7 +564,7 @@ fn match_mods(
         for len in (1..=3.min(lines.len() - i)).rev() {
             let cand = lines[i..i + len].join("\n");
             // 번호는 계산한 것이 먼저 (문구 틀 항목이 없으면 영어 대응표 → 한글 문구 틀·기존 대조)
-            let calc = sd.and_then(|sd| lookup_calc(t, &cand, use_local, props, sd));
+            let calc = sd.and_then(|sd| lookup_calc(t, &cand, use_local, props, sd, en));
             let text = match (sd, en) {
                 (Some(sd), Some(en)) => lookup_en(t, en, &cand, use_local, props, sd),
                 _ => None,
@@ -906,6 +909,33 @@ pub fn defence_options(item: &ParsedItem) -> Vec<Opt> {
         .into_iter()
         .map(|(k, label, v, q20)| (k.to_string(), format!("{label} {}+{}", comma0(v), if q20 { " (20퀄)" } else { "" }), false))
         .collect()
+}
+
+/// 경로석 보상 합계 속성 줄('무리 규모: +9% (augmented)') → 엔드게임 필터 (id, 줄 이름, 값).
+/// 필터 이름과 줄 이름이 같거나, 필터 이름에서 앞의 '경로석 '을 뗀 것과 같거나('경로석 무리 규모' ↔ '무리 규모',
+/// '경로석 부활' ↔ '부활 횟수'의 앞부분), 도움말과 같으면('경로석 IIR' 도움말 '아이템 희귀도 증가') 잇는다.
+/// 2026-12-12 1.0 경로석 복사 글: 부활 횟수 · 무리 규모 · 몬스터 희귀도 · 몬스터 효율 · 경로석 출현 확률
+pub fn map_reward_targets(defs: &Defs, item: &ParsedItem) -> Vec<(String, String, f64)> {
+    if item.map_tier.is_none() {
+        return Vec::new();
+    }
+    let flat = |s: &str| s.replace(' ', "");
+    item.other_props
+        .iter()
+        .filter_map(|(label, v)| {
+            let l = flat(label);
+            let (fid, ..) = defs.map_filters.iter().find(|(_, text, tip)| {
+                let t = flat(text);
+                let short = flat(text.strip_prefix("경로석 ").unwrap_or(text));
+                t == l || short == l || (!tip.is_empty() && flat(tip) == l) || (short.chars().count() >= 2 && l.starts_with(&short))
+            })?;
+            Some((fid.clone(), label.clone(), *v))
+        })
+        .collect()
+}
+
+pub fn map_reward_options(defs: &Defs, item: &ParsedItem) -> Vec<Opt> {
+    map_reward_targets(defs, item).into_iter().map(|(fid, label, v)| (format!("mapf:{fid}"), format!("{label} {}+", comma0(v)), false)).collect()
 }
 
 pub fn dps_options(item: &ParsedItem) -> Vec<Opt> {
@@ -1297,6 +1327,8 @@ pub struct QueryInfo {
     pub used_local: bool,
     /// 고른 옵션 중 거래소 옵션과 대조하지 못한 것 (표시 문구). 있으면 검색하지 않는다.
     pub unmatched: Vec<String>,
+    /// 카카오 사전엔 아직 없고 국제 사전에만 있는 번호로 건 옵션 (표시 문구) — 검색은 하되 카카오 페이지 열기는 막는다
+    pub intl_only: Vec<String>,
 }
 
 /// 숫자 찾기 (`-?\d+(?:\.\d+)?`): (시작, 끝)
@@ -1705,6 +1737,12 @@ pub fn build_query_with(
             info.criteria.push(format!("{label} {} 이상{}", comma0(value), if q20 { " (20퀄 기준)" } else { "" }));
         }
     }
+    for (fid, label, value) in map_reward_targets(defs, item) {
+        if sel(&format!("mapf:{fid}")) {
+            set_filter(&mut filters, "map_filters", &fid, json!({"min": value}));
+            info.criteria.push(format!("{label} {} 이상", comma0(value)));
+        }
+    }
     if sel("links") && item.max_links > 0 {
         set_filter(&mut filters, "socket_filters", "links", json!({"min": item.max_links}));
         info.criteria.push(format!("연결된 홈 {}개 이상", item.max_links));
@@ -1805,6 +1843,9 @@ pub fn build_query_with(
             }
             info.used_local |= matched.iter().any(|m| m.2);
             for (sid, text, _, negated, value, alts) in matched {
+                if !defs.stats.get(*section).is_some_and(|t| t.text_of.contains_key(&sid)) {
+                    info.intl_only.push(strip_ranges(&text));
+                }
                 // 숫자 없는 줄('항상 점화 유발')은 문구 틀이 정한 값으로 (그 외는 줄의 숫자로)
                 let filter_of = |sid: &str, negated: bool, value: Option<f64>| match value {
                     Some(v) if !sid.contains('|') => fixed_filter(sid, v),
@@ -2839,13 +2880,19 @@ pub fn run_search(
     for l in &mut listings {
         l.currency_name = currency_name(defs, &l.currency);
     }
+    // 카카오 사전에 아직 없는 옵션으로 건 검색: 카카오 거래소 페이지는 그 옵션을 몰라 조건이 깨져 보인다 → 열기만 막는다
+    let kakao_blind = !info.intl_only.is_empty() && !cfg.global_site;
+    if kakao_blind {
+        let sep = if info.note.is_empty() { "" } else { " · " };
+        info.note = format!("{}{sep}카카오 거래소에 아직 없는 옵션이 있어 브라우저 열기는 막음 ({})", info.note, info.intl_only.join(", "));
+    }
     Ok(SearchResult {
         game: item.game,
         label: info.title,
         league: league.to_string(),
         total,
         listings,
-        web_url: web_url(item.game, league, &qid, &query, cfg.global_site),
+        web_url: if kakao_blind { String::new() } else { web_url(item.game, league, &qid, &query, cfg.global_site) },
         note: info.note,
         status_text: status_text(status),
         criteria: info.criteria,
@@ -3620,6 +3667,7 @@ mod dump {
             println!("implicit {:?} fractured {:?} enchant {:?} tagged {:?}", it.implicit_mods, it.fractured_mods, it.enchant_mods, it.tagged_mods);
             println!("loose {:?}", it.loose_lines);
             println!("수치 옵션 {:?}", defence_options(&it));
+            println!("경로석 보상 {:?} (등급 {:?})", map_reward_options(&defs, &it), it.map_tier);
             // 유사 옵션은 앱처럼 전역 문구 틀로 옵션을 찾는다
             if crate::statdesc::get(game).is_none() {
                 let again = crate::client::extract(std::path::Path::new(&std::env::var(ggpk_env).unwrap()), game).unwrap();
@@ -3630,9 +3678,10 @@ mod dump {
             for m in &mods {
                 println!("  옵션 {} 「{}」 {}{}", m.0, m.1, m.3, if m.2 { " ✔기본 체크" } else { "" });
             }
-            let sel: BTreeSet<String> = default_selection(&defs, &it).into_iter().chain(mods.iter().map(|m| m.0.clone())).collect();
+            let sel: BTreeSet<String> =
+                default_selection(&defs, &it).into_iter().chain(mods.iter().map(|m| m.0.clone())).chain(map_reward_options(&defs, &it).into_iter().map(|m| m.0)).collect();
             let (q, info) = build_query_with(&defs, &it, &sel, "securable", Variant::Auto, Some(&sd), en.as_ref().or(Some(&defs.en_stats)));
-            println!("조건 {:?}\n못찾음 {:?}\nstats {}", info.criteria, info.unmatched, q["query"]["stats"]);
+            println!("조건 {:?}\n못찾음 {:?}\n국제 사전에만 {:?}\nstats {}\nfilters {}", info.criteria, info.unmatched, info.intl_only, q["query"]["stats"], q["query"]["filters"]);
             // 합쳐지는 옵션 줄 (앱의 옵션 목록 그대로): 합계 줄만 / 접사 줄과 함께 고른 조건
             for m in mod_options(&defs, &it).iter().filter(|m| m.3 == "sum") {
                 println!("  합계 줄 {} 「{}」", m.0, m.1);
@@ -4292,7 +4341,7 @@ mod calc_compare {
                         let now = et
                             .and_then(|et| lookup_en(t, et, line, use_local, None, &sd))
                             .or_else(|| lookup_stat(t, line, use_local, None, Some(&sd)));
-                        let calc = lookup_calc(t, line, use_local, None, &sd);
+                        let calc = lookup_calc(t, line, use_local, None, &sd, None);
                         let new = combine_hits(calc, now.clone());
                         let kind = match (&now, &new) {
                             (None, None) => continue,

@@ -493,7 +493,13 @@ impl Engine {
         let (defs, league, _) =
             self.search_defs(item.game).ok_or_else(|| NetError::Other("검색 정의 데이터 준비 중 — 잠시 후 다시".into()))?;
         let sc = self.search_cfg();
-        let (query, _) = checked_query(&defs, item, selected, &sc.status)?;
+        let (query, info) = checked_query(&defs, item, selected, &sc.status)?;
+        if !info.intl_only.is_empty() && !sc.global_site {
+            return Err(NetError::Other(format!(
+                "카카오 거래소에 아직 없는 옵션이 있어 브라우저로 열 수 없습니다: {}",
+                info.intl_only.join(", ")
+            )));
+        }
         Ok(query_url(item.game, &league, &query, sc.global_site))
     }
 

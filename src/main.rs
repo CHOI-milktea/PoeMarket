@@ -478,6 +478,7 @@ fn show_answer(it: Box<item::ParsedItem>, answer: engine::Answer, pos: (i32, i32
                 opts.retain(|o| o.0 != "base"); // 범위 줄에 '베이스'가 들어간다
             }
             opts.extend(search::defence_options(&it)); // 방어구: 방어도·회피·에너지 보호막 (20퀄 기준)
+            opts.extend(search::map_reward_options(d, &it)); // 경로석: 보상 합계 (무리 규모·경로석 출현 확률 …)
             let title = search::options_title(d, &it);
             // 무기 DPS 보기: 고른 피해 유형은 게임마다 기억 (보기 전용이라 고유 무기도 같이 — 검색 조건과는 따로다)
             let dps = search::dps_view(&it).map(|v| {

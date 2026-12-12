@@ -14,7 +14,9 @@ use crate::cache::Cache;
 use crate::net::{now, Http};
 use crate::watcher::Game;
 
-pub const DEFS_TTL: f64 = 24.0 * 3600.0;
+/// 거래소 정의를 다시 받는 주기. 거래소가 정의에 주는 캐시 기한(max-age=14400)과 같게 4시간 —
+/// 바뀌었는지 미리 알려 주는 머리말(ETag)이 없어 받아 봐야 안다. 패치 직후 사전이 늦게 채워져도 4시간 안에 따라간다 (2026-12-12)
+pub const DEFS_TTL: f64 = 4.0 * 3600.0;
 /// 영어 옵션 사전을 못 받았을 때 다시 시도할 때까지 (그동안 시세를 새로 받을 때마다 조르지 않게)
 const EN_RETRY: f64 = 3600.0;
 /// 정의 캐시에서 영어 옵션 사전의 종류 이름
@@ -182,6 +184,9 @@ pub struct Defs {
     /// 옵션이 아닌 표식 문구 → (종류 misc/pseudo, id)
     pub flags: HashMap<String, (String, String)>,
     pseudo_flags: Vec<(String, (String, String))>,
+    /// 엔드게임 필터 (id, 이름, 도움말) — map_bonus '경로석 출현 확률', map_iir '경로석 IIR'(아이템 희귀도 증가) …
+    /// 경로석 보상 합계 속성 줄을 이 필터로 검색한다
+    pub map_filters: Vec<(String, String, String)>,
 }
 
 /// 옵션 문구 → 스탯 id 사전.
@@ -400,6 +405,7 @@ impl Defs {
             categories: Vec::new(),
             category_index: HashMap::new(),
             flags: HashMap::new(),
+            map_filters: Vec::new(),
             pseudo_flags: Vec::new(),
         };
         if let Some(raw) = stats_raw {
@@ -470,6 +476,12 @@ impl Defs {
         for g in groups.as_array().into_iter().flatten() {
             let gid = g["id"].as_str().unwrap_or("");
             for f in g["filters"].as_array().into_iter().flatten() {
+                if gid == "map_filters" {
+                    if let (Some(fid), Some(text)) = (f["id"].as_str(), f["text"].as_str()) {
+                        let tip = f["tip"].as_str().unwrap_or("");
+                        self.map_filters.push((fid.to_string(), text.trim().to_string(), tip.trim().to_string()));
+                    }
+                }
                 if gid == "misc_filters" {
                     // '작열의 총주교 아이템' 같은 표식은 misc 필터
                     if let (Some(text), Some(fid)) = (f["text"].as_str(), f["id"].as_str()) {
