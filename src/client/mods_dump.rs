@@ -626,27 +626,35 @@ pub(crate) fn affix_items(ggpk: &Path, game: Game, classes: &[&str], labels: &cr
     let mut out = Vec::new();
     for ((cid, tags_of), row) in groups {
         let base_name = bases.string(row, name_col).unwrap_or_default();
+        // 베이스의 옵션 붙는 곳 (BaseItemTypes 120: 장비 1, 경로석 6, 주얼 11, 서판 36 — 2026-12-12 표 확인)
+        let dom = bases.i32(row, 120);
+        let is_map = cid == "Map";
+        // 1.0 경로석 옵션의 보상 스탯(…_final_from_map: 경로석 발견·희귀도·무리 규모·몬스터 효율 증폭)은 옵션 줄이 아니라
+        // 위쪽 속성 줄로 합쳐 보인다고 보고 뺀다 (실제 1.0 경로석 복사 글로 확인 필요 — 2026-12-12)
+        let shown = |st: Vec<(String, i32, i32)>| -> Vec<(String, i32, i32)> {
+            if is_map { st.into_iter().filter(|s| !s.0.ends_with("_final_from_map")).collect() } else { st }
+        };
         // 다른 옵션 목록: 훼손된(붙는 곳 28 접두·접미, 지도용 'Map…' 빼고) · 타락(붙는 곳 아이템, 생성 종류 5) ·
         // 희생의 오브(생성 종류는 고유, 옵션 태그 upgraded_corruption_mod) · 에센스
         let has_tag = |m: usize, want: &str| mods.list(m, col::TAGS, 16, |v, p| u64_at(v, p).ok().map(tag_name)).iter().any(|t| t == want);
         let pick = |dom: i32, gens: &[i32], tag: Option<&str>| -> Vec<usize> {
             (0..mods.rows)
                 .filter(|&m| mods.i32(m, col::DOMAIN) == dom && gens.contains(&mods.i32(m, col::GEN)))
-                .filter(|&m| !mods.string(m, col::ID).unwrap_or_default().starts_with("Map") && spawns(m, &tags_of))
+                .filter(|&m| (is_map || !mods.string(m, col::ID).unwrap_or_default().starts_with("Map")) && spawns(m, &tags_of))
                 .filter(|&m| tag.is_none_or(|t| has_tag(m, t)))
                 .collect()
         };
         // 희생의 오브는 이미 붙은 타락 옵션을 강화한다 — 이 아이템의 타락 옵션과 묶음이 같은 것만
         // (주얼용 'CorruptionUpgradeJewel…'은 붙는 태그가 default뿐이라 묶음으로 걸러야 한다)
-        let corrupt = pick(1, &[5], None);
+        let corrupt = pick(dom, &[5], None);
         let corrupt_fams: HashSet<String> = corrupt.iter().map(|&m| family_of(m)).collect();
-        let upgrade: Vec<usize> = pick(1, &[3], Some("upgraded_corruption_mod")).into_iter().filter(|&m| corrupt_fams.contains(&family_of(m))).collect();
+        let upgrade: Vec<usize> = pick(dom, &[3], Some("upgraded_corruption_mod")).into_iter().filter(|&m| corrupt_fams.contains(&family_of(m))).collect();
         let desecrated = pick(28, &[1, 2], None);
         // 영향(스루드의 완력 …): 아이템이 영향 태그(destruction)를 얻어야 붙는 접두·접미 — 일반 태그로는 안 붙는 것만
         let mut influenced_tags = tags_of.clone();
         influenced_tags.push("destruction".into());
         let influence: Vec<usize> = (0..mods.rows)
-            .filter(|&m| mods.i32(m, col::DOMAIN) == 1 && matches!(mods.i32(m, col::GEN), 1 | 2))
+            .filter(|&m| mods.i32(m, col::DOMAIN) == dom && matches!(mods.i32(m, col::GEN), 1 | 2))
             .filter(|&m| spawns(m, &influenced_tags) && !spawns(m, &tags_of))
             .collect();
         let mut pools = summarize("영향 (destruction)", &influence) + &summarize("훼손된 속성", &desecrated) + &summarize("타락", &corrupt) + &summarize("희생의 오브", &upgrade);
@@ -689,7 +697,8 @@ pub(crate) fn affix_items(ggpk: &Path, game: Game, classes: &[&str], labels: &cr
                 5 => has("armour"),
                 // 무예 무기 = 무기 중 마법봉·지팡이·셉터가 아닌 것 (짐작 — 방패 점검엔 안 쓰임)
                 0 => has("weapon") && !["wand", "staff", "sceptre"].iter().any(|t| has(t)),
-                _ => listed.is_empty() && core_cat.string(c, 0).as_deref() == Some("All"),
+                // 'All' = 모든 장비 (옵션 붙는 곳이 장비인 베이스 — 주얼·경로석·서판엔 룬 자리가 없다)
+                _ => dom == 1 && listed.is_empty() && core_cat.string(c, 0).as_deref() == Some("All"),
             }
         };
         let render = |st: Vec<(String, i32, i32)>| match render_mod(&st, &descs, &by_stat, true) {
@@ -735,7 +744,7 @@ pub(crate) fn affix_items(ggpk: &Path, game: Game, classes: &[&str], labels: &cr
             let mut implied = [false; 3];
             let mut skipped = Vec::new();
             for m in 0..mods.rows {
-                if mods.i32(m, col::DOMAIN) != 1 || !matches!(mods.i32(m, col::GEN), 1 | 2) {
+                if mods.i32(m, col::DOMAIN) != dom || !matches!(mods.i32(m, col::GEN), 1 | 2) {
                     continue;
                 }
                 let spawn: Vec<String> = mods.list(m, col::SPAWN_TAGS, 16, |v, p| u64_at(v, p).ok().map(tag_name));
@@ -752,6 +761,7 @@ pub(crate) fn affix_items(ggpk: &Path, game: Game, classes: &[&str], labels: &cr
                         Some((stats.string(k as usize, 0)?, mods.i32(m, col::MINMAX + i * 8), mods.i32(m, col::MINMAX + i * 8 + 4)))
                     })
                     .collect();
+                let st = shown(st);
                 match render_mod(&st, &descs, &by_stat, pick_max) {
                     Ok((lines, expect, range)) if !lines.is_empty() => {
                         let kind = if mods.i32(m, col::GEN) == 1 { "접두어" } else { "접미어" };
@@ -793,6 +803,12 @@ pub(crate) fn affix_items(ggpk: &Path, game: Game, classes: &[&str], labels: &cr
                     props += &format!("{}: {:.2}\n", first(&labels.aps, "초당 공격 횟수"), 1000.0 / w[1] as f64);
                 }
             }
+            // 경로석: 등급 줄 (베이스 이름 '경로석 (16등급)'의 수) — 앱은 이 줄로 지도인지 안다
+            if is_map {
+                let tier: String = base_name.chars().filter(|c| c.is_ascii_digit()).collect();
+                let head = labels.map_tier.iter().find(|h| h.contains("경로석")).cloned().unwrap_or_else(|| "경로석 등급:".into());
+                props += &format!("{head} {tier}\n");
+            }
             let props = if props.is_empty() { String::new() } else { format!("{props}--------\n") };
             let text = format!("아이템 종류: {}\n아이템 희귀도: 희귀\n시험 아이템\n{base_name}\n--------\n{props}아이템 레벨: 86\n--------\n{body}", class_ko(row));
             let label = format!("{cid}_{}_{}", tags_of.iter().filter(|t| *t != "default").cloned().collect::<Vec<_>>().join("+"), if pick_max { "max" } else { "min" });
@@ -807,7 +823,7 @@ pub(crate) fn affix_items(ggpk: &Path, game: Game, classes: &[&str], labels: &cr
             let ench_head = labels.enchant_header.iter().find(|h| h.contains("타락")).cloned().unwrap_or_else(|| "타락 향상".into());
             for (m, what) in ess_ms.iter().map(|&m| (m, "에센스")).chain(desecrated.iter().map(|&m| (m, "훼손"))).chain(influence.iter().map(|&m| (m, "영향"))).chain(corrupt.iter().map(|&m| (m, "타락"))).chain(upgrade.iter().map(|&m| (m, "희생"))) {
                 let id = mods.string(m, col::ID).unwrap_or_default();
-                match render_mod(&stats_of(m), &descs, &by_stat, pick_max) {
+                match render_mod(&shown(stats_of(m)), &descs, &by_stat, pick_max) {
                     Ok((lines, expect, range)) if !lines.is_empty() => {
                         let family = family_of(m);
                         if matches!(what, "에센스" | "훼손" | "영향") {
