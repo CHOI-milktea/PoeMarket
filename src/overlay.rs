@@ -1526,15 +1526,17 @@ impl Overlay {
         self.place(keep_pos && self.visible);
     }
 
-    /// 용병 그룹을 둘 이상 골랐으면 [검색] 자리에 [브라우저에서 열기]. 버튼이 바뀌었으면 true.
-    /// 로그인 없는 앱 검색은 용병 그룹을 하나만 받는다 — 브라우저는 로그인돼 있어 그대로 된다.
+    /// 용병 그룹을 둘 이상 골랐거나 가중 합계 유사 옵션을 골랐으면 [검색] 자리에 [브라우저에서 열기]. 버튼이 바뀌었으면 true.
+    /// 로그인 없는 앱 검색은 용병 그룹을 하나만 받고, 가중 합계 묶음(weight·weight2)은 아예 받지 않는다
+    /// (2026-12-14 실검색: 필터 하나짜리도 '쿼리가 너무 복잡합니다') — 브라우저는 로그인돼 있어 그대로 된다.
     fn sync_search_button(&mut self) -> bool {
-        if self.merc_groups.is_empty() {
-            return false;
-        }
-        let picked: std::collections::HashSet<usize> =
-            self.merc_groups.iter().filter(|(k, _)| self.checks.get(*k).copied().unwrap_or(false)).map(|(_, g)| *g).collect();
-        let browser = picked.len() > 1;
+        let on = |k: &str| self.checks.get(k).copied().unwrap_or(false);
+        let picked: std::collections::HashSet<usize> = self.merc_groups.iter().filter(|(k, _)| on(k)).map(|(_, g)| *g).collect();
+        let weighted = crate::pseudo::RULES
+            .iter()
+            .enumerate()
+            .any(|(i, r)| r.weighted && on(&format!("pseudo:{i}")));
+        let browser = picked.len() > 1 || weighted;
         for line in self.content.iter_mut() {
             let Line::Buttons(b) = line else { continue };
             for btn in b.iter_mut() {
@@ -2562,6 +2564,13 @@ mod render_test {
             o.checks.insert("merc:4".into(), false);
             assert!(o.sync_search_button());
             assert!(o.content.iter().any(|l| matches!(l, Line::Buttons(b) if matches!(b[0].1, Some(Action::Search(_))))));
+            // 가중 합계 유사 옵션도 로그인 없이는 검색이 안 된다 → 고르면 [브라우저에서 열기]
+            let w = format!("pseudo:{}", crate::pseudo::RULES.iter().position(|r| r.weighted).unwrap());
+            o.checks.insert(w.clone(), true);
+            assert!(o.sync_search_button());
+            assert!(o.content.iter().any(|l| matches!(l, Line::Buttons(b) if matches!(b[0].1, Some(Action::OpenQuery(_))))));
+            o.checks.insert(w, false);
+            assert!(o.sync_search_button());
         });
     }
 

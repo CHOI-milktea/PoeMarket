@@ -11,7 +11,10 @@ pub struct Rule {
     pub text: &'static str,
     /// POE2 거래소에도 있는가 (주문 피해 유사 옵션은 POE1에만 있다)
     pub poe2: bool,
+    /// 거래소에 이 유사 옵션이 없어 가중 합계 묶음({"type":"weight"})으로 건다 — parts의 스탯 × 배수의 합.
+    /// id는 거래소 id가 아니라 이름표(설정의 방향 기억에만 쓴다)
     /// 능력치에서 더 들어가는 것 — 게임마다 배수가 다르다 (POE1 ½: 힘 2당 생명력 1 / POE2 ×2: 힘 1당 생명력 2)
+    pub weighted: bool,
     pub attrs: &'static [&'static str],
     pub parts: &'static [(&'static str, f64)],
 }
@@ -44,6 +47,11 @@ const STR_INT: &str = "stat_1535626285"; // 힘 및 지능 +#
 const DEX_INT: &str = "stat_2300185227"; // 민첩 및 지능 +#
 // 피해
 const SPELL_DMG: &str = "stat_2974417149"; // 주문 피해 #% 증가
+// 공격 시 원소 피해 추가 (장갑·반지·목걸이·화살통의 전역 옵션 — 무기 자체 옵션은 번호가 달라 안 들어간다).
+// 거래소 값은 '#~#'의 평균
+const ATK_FIRE: &str = "stat_1573130764"; // 공격 시 화염 피해 #~# 추가
+const ATK_COLD: &str = "stat_4067062424"; // 공격 시 냉기 피해 #~# 추가
+const ATK_LIGHT: &str = "stat_1754445556"; // 공격 시 번개 피해 #~# 추가
 
 /// 옵션 창에 보여 줄 유사 옵션 (사용자가 고름 — 단일 저항 총·카오스·총 저항·능력치 총·모든 원소 저항력 총은 뺐다, 2026-12-09)
 pub const RULES: &[Rule] = &[
@@ -51,6 +59,7 @@ pub const RULES: &[Rule] = &[
         id: "pseudo.pseudo_total_elemental_resistance",
         text: "원소 저항력 총 +#%",
         poe2: true,
+        weighted: false,
         attrs: &[],
         parts: &[
             (FIRE, 1.0), (COLD, 1.0), (LIGHT, 1.0),
@@ -61,11 +70,20 @@ pub const RULES: &[Rule] = &[
     },
     // 실검색 (2026-12-09): 생명력 총 = 생명력 + 힘 × 배수, 마나 총 = 마나 + 지능 × 배수
     // (POE1 ½ — 틀린 4개, POE2 스탠다드 ×2 — 틀린 15개가 다 이것으로 맞음)
-    Rule { id: "pseudo.pseudo_total_life", text: "생명력 최대치 총 +#", poe2: true, attrs: &[STR, STR_DEX, STR_INT, ALL_ATTR], parts: &[(LIFE, 1.0)] },
-    Rule { id: "pseudo.pseudo_total_mana", text: "마나 최대치 총 +#", poe2: true, attrs: &[INT, STR_INT, DEX_INT, ALL_ATTR], parts: &[(MANA, 1.0)] },
+    Rule { id: "pseudo.pseudo_total_life", text: "생명력 최대치 총 +#", poe2: true, weighted: false, attrs: &[STR, STR_DEX, STR_INT, ALL_ATTR], parts: &[(LIFE, 1.0)] },
+    Rule { id: "pseudo.pseudo_total_mana", text: "마나 최대치 총 +#", poe2: true, weighted: false, attrs: &[INT, STR_INT, DEX_INT, ALL_ATTR], parts: &[(MANA, 1.0)] },
     // 실검색: 방어구 로컬 '에너지 보호막 최대치 +#'도 들어간다 (POE1 틀린 10개가 다 이것, POE2 20개 맞음)
-    Rule { id: "pseudo.pseudo_total_energy_shield", text: "에너지 보호막 최대치 총 +#", poe2: true, attrs: &[], parts: &[(ES, 1.0), (LOCAL_ES, 1.0)] },
-    Rule { id: "pseudo.pseudo_increased_spell_damage", text: "주문 피해 총 #% 증가", poe2: false, attrs: &[], parts: &[(SPELL_DMG, 1.0)] },
+    Rule { id: "pseudo.pseudo_total_energy_shield", text: "에너지 보호막 최대치 총 +#", poe2: true, weighted: false, attrs: &[], parts: &[(ES, 1.0), (LOCAL_ES, 1.0)] },
+    // 가중 합계 (거래소에 유사 옵션이 없음, 2026-12-13 사용자 요청 — 우선 원소만)
+    Rule {
+        id: "weight.attack_added_elemental_damage",
+        text: "공격 시 원소 피해 추가 총 평균 #",
+        poe2: true,
+        weighted: true,
+        attrs: &[],
+        parts: &[(ATK_FIRE, 1.0), (ATK_COLD, 1.0), (ATK_LIGHT, 1.0)],
+    },
+    Rule { id: "pseudo.pseudo_increased_spell_damage", text: "주문 피해 총 #% 증가", poe2: false, weighted: false, attrs: &[], parts: &[(SPELL_DMG, 1.0)] },
 ];
 
 impl Rule {

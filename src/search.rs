@@ -518,8 +518,9 @@ type Matched = (String, String, bool, bool, Option<f64>, Vec<(String, bool, Opti
 /// '모든 저항 최대치 +#%' ↔ 거래소 '플레이어 저항 최대치 #%' = map_additional_player_maximum_resistances_%).
 /// 남겨 두면 '둘 중 하나'로 걸려 엉뚱한 매물이 섞이고 합계도 못 낸다 (2026-12-12).
 /// 지도 스탯 = 문구 틀의 첫 스탯 이름이 map_ (캐시가 예전 것이면 거래소 문구가 '지도에서 '로 시작하는 것만).
-/// 후보가 하나는 남게 하고, 지도·경로석·서판은 그대로 둔다
+/// 후보가 하나는 남게 하고, 지도·경로석·서판은 그대로 둔다. 그 전에 종류 전용 스탯을 고른다 (pick_class_stat)
 fn drop_map_alts(defs: &Defs, item: &ParsedItem, section: &str, sd: Option<&StatDesc>, matched: &mut [Matched]) {
+    pick_class_stat(defs, item, matched);
     let Some(t) = defs.stats.get(section) else { return };
     if item.map_tier.is_some() || item_category(defs, item).is_some_and(|c| c.0.starts_with("map")) {
         return;
@@ -536,6 +537,31 @@ fn drop_map_alts(defs: &Defs, item: &ParsedItem, section: &str, sd: Option<&Stat
         let first = all.remove(0);
         (m.0, m.3, m.4) = first;
         m.5 = all;
+    }
+}
+
+/// 같은 문장을 내는 아이템 종류 전용 스탯 (거래소 카테고리, 스탯 번호). '주문 피해 #% 증폭'은 마법봉·지팡이·집중구마다
+/// 스탯이 따로 있다 (wand_/staff_/foci_mod_all_spell_damage_+%_final, 거래소 번호는 스탯 이름으로 계산해 확인).
+/// 게임 옵션 표 전체(mods_dump)에서 문장이 겹치는 종류 전용 스탯은 이 셋뿐이다 (2026-12-13)
+const CLASS_STATS: [(&str, &str); 3] =
+    [("weapon.wand", "stat_586295982"), ("weapon.staff", "stat_2886964002"), ("armour.focus", "stat_3217704906")];
+
+/// 후보가 모두 CLASS_STATS면 아이템 종류의 것 하나로 — '이 중 하나라도'로 두면 같은 스탯 두 줄(순수·혼합 옵션)을
+/// 합치지 못하고 합계 줄도 못 만든다
+fn pick_class_stat(defs: &Defs, item: &ParsedItem, matched: &mut [Matched]) {
+    let Some((cat, _)) = item_category(defs, item) else { return };
+    let Some(&(_, want)) = CLASS_STATS.iter().find(|c| c.0 == cat) else { return };
+    let class_stat = |sid: &str| CLASS_STATS.iter().any(|c| stat_part(sid) == c.1);
+    for m in matched.iter_mut().filter(|m| !m.5.is_empty()) {
+        if !class_stat(&m.0) || !m.5.iter().all(|a| class_stat(&a.0)) {
+            continue;
+        }
+        if stat_part(&m.0) != want {
+            let Some(k) = m.5.iter().position(|a| stat_part(&a.0) == want) else { continue };
+            let a = m.5.remove(k);
+            (m.0, m.3, m.4) = a;
+        }
+        m.5.clear();
     }
 }
 
@@ -1136,10 +1162,11 @@ pub fn mod_options(defs: &Defs, item: &ParsedItem) -> Vec<(String, String, bool,
 /// 접사 줄은 그대로 두고 합계 줄을 하나 더 보여 준다 — 사용자가 어느 쪽을 원할지 모른다.
 /// 옵션 표(mods_dump)에서 같이 붙을 수 있는 것으로 뽑은 것 중 사용자가 고른 스탯만
 /// (방어 %·마나·생명력은 속성 줄·유사 옵션이 맡는다). 두 게임이 같은 번호를 쓴다
-const SUM_STATS: [&str; 6] = [
+const SUM_STATS: [&str; 7] = [
     "stat_2974417149", // 주문 피해 #% 증가
     "stat_586295982",  // 주문 피해 #% 증폭 (마법봉)
     "stat_2886964002", // 주문 피해 #% 증폭 (지팡이)
+    "stat_3217704906", // 주문 피해 #% 증폭 (집중구)
     "stat_803737631",  // 정확도 +#
     "stat_691932474",  // 정확도 +# (무기 자체)
     "stat_3917489142", // 발견하는 아이템 희귀도 #% 증가
@@ -1954,8 +1981,8 @@ pub fn build_query_with(
         // 그 스탯을 합친 값 하나로 갖고 있다 — 조건을 따로 걸면 큰 쪽 하나만 건 것과 같다.
         // 그래서 같은 스탯 id끼리 하나로 합친다: 최소(min)끼리 더하고, 부호 뒤집힌 것(max)끼리 더한다.
         let mut merged: Vec<(Value, &str, Vec<String>)> = Vec::new(); // (조건, 이름, 문구들)
-        // 같은 게임 문장의 스탯이 여럿이라 하나로 못 고른 것: (조건들, 대표 조건, 이름, 문구) → '이 중 하나라도'
-        let mut any_of: Vec<(Vec<Value>, Value, &str, String)> = Vec::new();
+        // 같은 게임 문장의 스탯이 여럿이라 하나로 못 고른 것: (조건들, 대표 조건, 이름, 문구들) → '이 중 하나라도'
+        let mut any_of: Vec<(Vec<Value>, Value, &str, Vec<String>)> = Vec::new();
         for (section, group, label, key, only) in &picked {
             let dir = dirs.get(key.as_str()).copied();
             // 기준값: 고유는 늘 현재값, 그 밖엔 옵션 창에서 고른 것 (없으면 mod_filter의 규칙)
@@ -1989,8 +2016,39 @@ pub fn build_query_with(
                 }
                 let f = with_dir(filter_of(&sid, negated, value));
                 if !alts.is_empty() {
-                    let fs = std::iter::once(f.clone()).chain(alts.iter().map(|a| with_dir(filter_of(&a.0, a.1, a.2)))).collect();
-                    any_of.push((fs, f, label, strip_ranges(&text)));
+                    let fs: Vec<Value> =
+                        std::iter::once(f.clone()).chain(alts.iter().map(|a| with_dir(filter_of(&a.0, a.1, a.2)))).collect();
+                    // 후보가 똑같은 줄끼리는 같은 스탯이다 (지팡이의 '주문 피해 #% 증폭' 두 줄은 둘 다 지팡이용 스탯 —
+                    // 후보 셋은 마법봉·지팡이·집중구용, 2026-12-13) → 거래소는 합친 값 하나로 가지므로 후보마다 값을 더해 한 줄로
+                    let ids = |v: &[Value]| {
+                        let mut x: Vec<String> = v.iter().map(|f| f["id"].to_string()).collect();
+                        x.sort();
+                        x
+                    };
+                    let summed = any_of.iter().position(|a| ids(&a.0) == ids(&fs)).and_then(|at| {
+                        let a = &any_of[at];
+                        let add = |old: &Value| -> Option<Value> {
+                            let new = fs.iter().find(|n| n["id"] == old["id"])?;
+                            let v = sum_values(&old["value"], &new["value"])?;
+                            let mut out = old.clone();
+                            if v.is_null() {
+                                out.as_object_mut()?.remove("value");
+                            } else {
+                                out["value"] = v;
+                            }
+                            Some(out)
+                        };
+                        let filters = a.0.iter().map(add).collect::<Option<Vec<Value>>>()?;
+                        Some((at, filters, add(&a.1)?))
+                    });
+                    match summed {
+                        Some((at, filters, rep)) => {
+                            any_of[at].0 = filters;
+                            any_of[at].1 = rep;
+                            any_of[at].3.push(strip_ranges(&text));
+                        }
+                        None => any_of.push((fs, f, label, vec![strip_ranges(&text)])),
+                    }
                     continue;
                 }
                 let text = strip_ranges(&text);
@@ -2029,9 +2087,9 @@ pub fn build_query_with(
         // 스탯이라 한 아이템에 함께 붙지 않는다 → '최소 줄 수개'가 '줄마다 하나씩'과 같다.
         if !any_of.is_empty() {
             let mut all: Vec<Value> = Vec::new();
-            for (filters, f, label, text) in &any_of {
-                let extra = extra_of(f, std::slice::from_ref(text));
-                info.criteria.push(format!("{label}: {text}{extra} — 같은 문장의 스탯 {}개 중 하나", filters.len()));
+            for (filters, f, label, texts) in &any_of {
+                let extra = extra_of(f, texts);
+                info.criteria.push(format!("{label}: {}{extra} — 같은 문장의 스탯 {}개 중 하나", texts.join(" + "), filters.len()));
                 all.extend(filters.iter().cloned());
             }
             stats.push(json!({"type": "count", "value": {"min": any_of.len()}, "filters": all}));
@@ -2045,6 +2103,7 @@ pub fn build_query_with(
     if !pseudo_keys.is_empty() {
         let totals = pseudo_totals(defs, item);
         let mut fs = Vec::new();
+        let mut weights = Vec::new();
         for (i, key) in pseudo_keys {
             let Some(&(_, t)) = totals.iter().find(|x| x.0 == i) else { continue };
             let rule = &crate::pseudo::RULES[i];
@@ -2053,14 +2112,33 @@ pub fn build_query_with(
                 Dir::Down => (json!({"max": t}), format!(" ({} 이하)", short_g(t))),
                 Dir::Any => (Value::Null, String::new()),
             };
-            fs.push(if value.is_null() { json!({"id": rule.id}) } else { json!({"id": rule.id, "value": value}) });
             info.criteria.push(format!("유사 옵션: {}{extra}", rule.label(t)));
+            if rule.weighted {
+                // 가중 합계 묶음: 스탯마다 배수. 명시 옵션에 더해 이 아이템에 분열 옵션이 있으면 분열 쪽 번호도
+                let mut sections = vec!["explicit"];
+                if !item.fractured_mods.is_empty() {
+                    sections.push("fractured");
+                }
+                let filters: Vec<Value> = rule
+                    .parts
+                    .iter()
+                    .flat_map(|(stat, w)| sections.iter().map(move |sec| json!({"id": format!("{sec}.{stat}"), "value": {"weight": w}})))
+                    .collect();
+                let mut g = json!({"type": "weight", "filters": filters});
+                if !value.is_null() {
+                    g["value"] = value;
+                }
+                weights.push(g);
+                continue;
+            }
+            fs.push(if value.is_null() { json!({"id": rule.id}) } else { json!({"id": rule.id, "value": value}) });
         }
         match stats.iter_mut().find(|g| g["type"] == "and") {
             Some(g) => g["filters"].as_array_mut().unwrap().extend(fs),
             None if !fs.is_empty() => stats.push(json!({"type": "and", "filters": fs})),
             None => {}
         }
+        stats.extend(weights);
     }
 
     // 용병 스킬·보조 (값 없이 있기만 하면). 스킬 구획 하나 = 거래소 '용병 그룹'({"type":"mercenary"})
@@ -3833,6 +3911,11 @@ mod dump {
             let (q, info) = build_query_with(&defs, &it, &sel, "securable", Variant::Auto, Some(&sd), en.as_ref().or(Some(&defs.en_stats)));
             println!("조건 {:?}\n못찾음 {:?}\n국제 사전에만 {:?}\nstats {}\nfilters {}", info.criteria, info.unmatched, info.intl_only, q["query"]["stats"], q["query"]["filters"]);
             // 합쳐지는 옵션 줄 (앱의 옵션 목록 그대로): 합계 줄만 / 접사 줄과 함께 고른 조건
+            for m in mod_options(&defs, &it).iter().filter(|m| m.3 == "pseudo") {
+                let only: BTreeSet<String> = default_selection(&defs, &it).into_iter().chain([m.0.clone()]).collect();
+                let (q1, i1) = build_query(&defs, &it, &only, "securable", Variant::Auto);
+                println!("  유사 줄 {} 「{}」 {:?} {}", m.0, m.1, i1.criteria, q1["query"]["stats"]);
+            }
             for m in mod_options(&defs, &it).iter().filter(|m| m.3 == "sum") {
                 println!("  합계 줄 {} 「{}」", m.0, m.1);
                 let only: BTreeSet<String> = default_selection(&defs, &it).into_iter().chain([m.0.clone()]).collect();
