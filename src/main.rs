@@ -368,6 +368,7 @@ pub(crate) fn settings_view(cfg: &Config, game: Option<Game>, list: Option<Vec<(
         exit_with_game: cfg.bool("exit_with_game"),
         startup_notification: cfg.bool("startup_notification"),
         update_check: cfg.bool("update_check"),
+        copy_key_gap_ms: cfg.f64("copy_key_gap_ms").clamp(0.0, clip::KEY_GAP_MAX as f64) as i32,
         font_scale: match cfg.f64("font_scale") {
             s if s > 0.0 => s,
             _ => 1.0,
@@ -404,12 +405,16 @@ fn apply_settings(keys: &std::collections::BTreeSet<String>) {
         if let Some(n) = radio("result_count").and_then(|v| v.parse::<u64>().ok()) {
             put("result_count", serde_json::json!(n), format!("result_count = {n}"));
         }
+        if let Some(n) = radio("copy_key_gap_ms").and_then(|v| v.parse::<u64>().ok()) {
+            put("copy_key_gap_ms", serde_json::json!(n), format!("copy_key_gap_ms = {n}"));
+        }
         for name in ["rank_by_ingame_rate", "exit_with_game", "startup_notification", "update_check"] {
             let on = check(name);
             put(name, serde_json::json!(on), format!("{name} = {on}"));
         }
         mouse::set_button(&s.cfg.str("mouse_button"));
         clip::set_nudge(s.cfg.bool("controller_copy"));
+        clip::set_key_gap(s.cfg.f64("copy_key_gap_ms"));
         if let Some(e) = ENGINE.get() {
             e.set_search_cfg(&s.cfg);
         }
@@ -756,6 +761,7 @@ fn main() {
     let button = cfg.str("mouse_button");
     mouse::set_button(&button);
     clip::set_nudge(cfg.bool("controller_copy"));
+    clip::set_key_gap(cfg.f64("copy_key_gap_ms"));
 
     let main = create_main_window();
     if main.is_null() {

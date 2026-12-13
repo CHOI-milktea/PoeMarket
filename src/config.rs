@@ -45,6 +45,8 @@ fn defaults() -> Map<String, Value> {
         "exit_with_game": false,
         "startup_notification": true,
         "update_check": true,
+        // 복사 키(Ctrl·C) 사이 간격 ms, 0 = 한 번에 (설정 창 숫자 칸)
+        "copy_key_gap_ms": 0,
         // 컨트롤러 사용: 복사가 안 되면 커서를 (0, 0)에 보냈다 돌려놓고 다시 복사 — 설정 창엔 없고 이 파일에서만 켠다
         "controller_copy": false,
         "font_scale": 1.0,

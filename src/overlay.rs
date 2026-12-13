@@ -168,6 +168,8 @@ pub struct SettingsView {
     pub exit_with_game: bool,
     pub startup_notification: bool,
     pub update_check: bool,
+    /// 복사 키(Ctrl·C) 사이 간격 ms (0 = 한 번에) — 복사가 가끔 씹힐 때
+    pub copy_key_gap_ms: i32,
     pub font_scale: f64,
 }
 
@@ -179,6 +181,8 @@ enum Kind {
     /// 화살표를 누르면 방향이, 수를 누르면 기준값(같은 계층 최소값 ↔ 현재 수치)이 바뀐다 (그 방향의 toggle일 때만)
     /// nums: 방향별로 보여 줄 수 (↑, ↓) — 같은 계층 최소값 기준, nums_now: 현재 수치 기준
     Cond { key: String, nums: (String, String), nums_now: (String, String), toggle: (bool, bool), arrow_w: i32 },
+    /// 숫자 칸 (Line::Stepper의 오른쪽): [수 단위] 상자 + ▲·▼ 상자 (한 변 arrow_w)
+    Stepper { key: String, unit: String, min: i32, max: i32, step: i32, arrow_w: i32 },
     Divider,
     /// 무기 DPS 보기의 피해 유형 이름표 ([물+번 ▾]) — 누르면 고르기 칸이 열리고 닫힌다.
     /// segs의 x는 이름표 안쪽 왼쪽 끝부터. off: 창 내용 오른쪽 끝 ~ 이름표 오른쪽 끝 (창 너비가 정해진 뒤 자리를 잡는다)
@@ -262,6 +266,8 @@ pub enum Line {
     /// 위아래 여백을 더 둔 글 (가격 줄)
     Padded(String, Font, COLORREF, i32),
     Check { key: String, text: String, on: bool, color: COLORREF },
+    /// 숫자 칸 줄 (설정 창): 글 …… [수 단위][▲][▼]. 화살표로 step씩 min~max. 적용하면 'key=수'로 나간다
+    Stepper { key: String, text: String, value: i32, min: i32, max: i32, step: i32, unit: String },
     /// 값 조건 칸이 붙은 옵션 줄: (보여 줄 수, 기본 방향)
     CheckCond {
         key: String,
@@ -306,6 +312,8 @@ pub struct Overlay {
     cond_mem: HashMap<String, (String, f64)>,
     /// 조건 칸 줄의 기준값: true = 현재 수치, false = 같은 계층 최소값
     bases: HashMap<String, bool>,
+    /// 숫자 칸의 지금 값 (설정 창)
+    nums: HashMap<String, i32>,
     groups: Vec<Group>,
     size: (i32, i32),
     /// 직전에 화면에 놓였던 크기 (유예 영역 계산용 — layout이 size를 바꾸기 전 값)
@@ -650,6 +658,7 @@ impl Overlay {
                 dirs: HashMap::new(),
                 cond_mem: HashMap::new(),
                 bases: HashMap::new(),
+                nums: HashMap::new(),
                 dps_pick: None,
                 dps_open: false,
                 dps_key: None,
@@ -867,6 +876,24 @@ impl Overlay {
                     y = r.bottom;
                     max_r = max_r.max(r.right + if st.is_some() { box_gap } else { 0 });
                     band_end(&mut items, &mut y, st, &mut band_i, Some((r, key)));
+                }
+                Line::Stepper { key, text, value, min, max, step, unit } => {
+                    self.nums.entry(key.clone()).or_insert(*value);
+                    let st = band_start(bands, &items, &mut y);
+                    let (w, h) = self.measure(dc, text, Font::Sm, None);
+                    let r = rect(pad_x + 1, y, pad_x + 1 + w, y + h + p(2.0));
+                    items.push(Item { kind: Kind::Text { text: text.clone(), font: Font::Sm, color: FG, wrap: false }, rect: r });
+                    // 숫자 칸: 가장 큰 수 폭 + 단위, 화살표 상자 두 개 — 가로 자리는 창 너비가 정해진 뒤 오른쪽 끝으로
+                    let num_w = self.measure(dc, &format!("{max} {unit}"), Font::Sm, None).0 + p(10.0);
+                    let arrow_w = (one as f64 * 0.85).round() as i32;
+                    let cw = num_w + 2 * (p(3.0) + arrow_w);
+                    items.push(Item {
+                        kind: Kind::Stepper { key: key.clone(), unit: unit.clone(), min: *min, max: *max, step: *step, arrow_w },
+                        rect: rect(0, r.top, cw, r.top + one + p(2.0)),
+                    });
+                    y = r.bottom;
+                    max_r = max_r.max(r.right + p(12.0) + cw);
+                    band_end(&mut items, &mut y, st, &mut band_i, None);
                 }
                 Line::CheckCond { key, text, on, color, nums, dir, mem, nums_now, now, toggle } => {
                     self.checks.entry(key.clone()).or_insert(*on);
@@ -1141,9 +1168,9 @@ impl Overlay {
                     it.rect.left = 1; // 띠는 창 테두리 안쪽 끝에서 끝까지
                     it.rect.right = width - 1;
                 }
-                Kind::Cond { .. } => {
+                Kind::Cond { .. } | Kind::Stepper { .. } => {
                     let cw = it.rect.right - it.rect.left;
-                    it.rect.right = width - pad_x - 1; // 조건 칸은 오른쪽 끝에
+                    it.rect.right = width - pad_x - 1; // 조건 칸·숫자 칸은 오른쪽 끝에
                     it.rect.left = it.rect.right - cw;
                 }
                 Kind::DpsChip { off, .. } => {
@@ -1487,6 +1514,7 @@ impl Overlay {
         self.dirs.clear();
         self.cond_mem.clear();
         self.bases.clear();
+        self.nums.clear();
         self.merc_groups.clear();
         self.pick_hide();
         self.detail_hide();
@@ -1846,6 +1874,15 @@ impl Overlay {
         c.push(check("exit_with_game", "게임을 끄면 같이 종료", v.exit_with_game));
         c.push(check("startup_notification", "켤 때 알림", v.startup_notification));
         c.push(check("update_check", "켤 때 새 버전 확인", v.update_check));
+        c.push(Line::Stepper {
+            key: "set:copy_key_gap_ms".into(),
+            text: "복사 키 사이 간격 (복사가 가끔 안 될 때)".into(),
+            value: v.copy_key_gap_ms,
+            min: 0,
+            max: crate::clip::KEY_GAP_MAX,
+            step: 2,
+            unit: "ms".into(),
+        });
         c.push(Line::Text(format!("글자 크기 {:.1}배 — {} + 휠로 조절", v.font_scale, v.button_label), Font::Sm, DIM));
 
         c.push(Line::Buttons(vec![("적용".into(), Some(Action::ApplySettings(BTreeSet::new())), true)]));
@@ -1869,6 +1906,9 @@ impl Overlay {
         for (k, n) in self.bases.iter().filter(|(k, _)| on(k)) {
             out.insert(crate::search::base_key(k, *n));
         }
+        for (k, v) in &self.nums {
+            out.insert(format!("{k}={v}"));
+        }
         out
     }
 
@@ -1887,6 +1927,24 @@ impl Overlay {
         if self.dps_open {
             self.pick_hide();
             unsafe { InvalidateRect(self.hwnd, null(), 0) };
+        }
+        // 숫자 칸: ▲ 누르면 step만큼 올리고 ▼ 누르면 내린다 (min~max)
+        if let Some((key, delta, min, max)) = self.items.iter().find_map(|it| match &it.kind {
+            Kind::Stepper { key, min, max, step, arrow_w, .. } if contains(&it.rect, x, y) => {
+                let down_l = it.rect.right - arrow_w; // 맨 오른쪽 ▼
+                let up_l = down_l - px(3.0 * self.margin(), self.dpi) - arrow_w; // 그 왼쪽 ▲
+                let d = if x >= down_l { -*step } else if x >= up_l { *step } else { 0 };
+                Some((key.clone(), d, *min, *max))
+            }
+            _ => None,
+        }) {
+            if delta != 0 {
+                if let Some(v) = self.nums.get_mut(&key) {
+                    *v = (*v + delta).clamp(min, max);
+                    unsafe { InvalidateRect(self.hwnd, null(), 0) };
+                }
+            }
+            return;
         }
         // 조건 칸 (체크한 줄에만 보인다) — 화살표 쪽을 누르면 ↑ → ↓ → –, 수 쪽을 누르면 기준값
         if let Some((key, on_num, toggle)) = self.items.iter().find_map(|it| match &it.kind {
@@ -2147,6 +2205,36 @@ impl Overlay {
                         }
                         let tr = rect(r.left + bs + px(5.0 * self.margin(), self.dpi), r.top, r.right, r.bottom);
                         text(t, &tr, Font::Sm, *color, 0);
+                    }
+                    Kind::Stepper { key, unit, min, max, arrow_w, .. } => {
+                        let v = self.nums.get(key).copied().unwrap_or(*min);
+                        let aw = *arrow_w;
+                        let gap = px(3.0 * self.margin(), self.dpi);
+                        let rad = px(2.5 * self.margin(), self.dpi) as f32;
+                        let ay = r.top + (self.check_line_h - aw) / 2 + 1;
+                        let down = rect(r.right - aw, ay, r.right, ay + aw);
+                        let up = rect(down.left - gap - aw, ay, down.left - gap, ay + aw);
+                        // 수 상자: 화살표 상자와 같은 높이, 글은 오른쪽 정렬
+                        let nb = rect(r.left, ay, up.left - gap, ay + aw);
+                        round_rect(mem, nb, rad, BOX, Some((BOX_LINE, false)));
+                        let nr = rect(nb.left, r.top, nb.right - px(5.0 * self.margin(), self.dpi), r.bottom);
+                        text(&format!("{v} {unit}"), &nr, Font::Sm, if v == 0 { DIM } else { GOLD }, DT_RIGHT);
+                        // 화살표 — 끝에 닿은 쪽은 흐리게
+                        for (b, is_up) in [(up, true), (down, false)] {
+                            let at_end = if is_up { v >= *max } else { v <= *min };
+                            round_rect(mem, b, rad, BOX, Some((if at_end { DIVIDER } else { BOX_LINE }, false)));
+                            let (l, t, s) = (b.left as f32, b.top as f32, aw as f32);
+                            let (cx, wid, hw) = (l + s / 2.0, (s / 7.0).max(1.6), s * 0.24);
+                            let (top, bot) = (t + s * 0.22, t + s * 0.78);
+                            let col = if at_end { DIM } else { FG };
+                            if is_up {
+                                smooth_lines(mem, &[(cx, bot), (cx, top)], col, wid);
+                                smooth_lines(mem, &[(cx - hw, top + hw), (cx, top), (cx + hw, top + hw)], col, wid);
+                            } else {
+                                smooth_lines(mem, &[(cx, top), (cx, bot)], col, wid);
+                                smooth_lines(mem, &[(cx - hw, bot - hw), (cx, bot), (cx + hw, bot - hw)], col, wid);
+                            }
+                        }
                     }
                     Kind::Cond { key, nums, nums_now, arrow_w, .. } => {
                         if !self.checks.get(key).copied().unwrap_or(false) {
@@ -3282,6 +3370,7 @@ mod render_test {
                 exit_with_game: false,
                 startup_notification: true,
                 update_check: true,
+                copy_key_gap_ms: 0,
                 font_scale: 1.0,
             };
             o.show_settings((100, 100), &v);
@@ -3301,6 +3390,25 @@ mod render_test {
             // 고른 선택지를 다시 눌러도 꺼지지 않는다 (한 줄에 하나는 늘 켜져 있다)
             let (x, y) = at(o, "set:browser_site=global");
             o.click(x, y);
+            // 숫자 칸: 0에서 ▼는 그대로, ▲ 4번(+8) → ▼ 1번(-2) = 6. 수 상자를 눌러도 그대로
+            let (sr, aw) = o
+                .items
+                .iter()
+                .find_map(|it| match &it.kind {
+                    Kind::Stepper { arrow_w, .. } => Some((it.rect, *arrow_w)),
+                    _ => None,
+                })
+                .expect("숫자 칸");
+            let cy = (sr.top + sr.bottom) / 2;
+            let (down_x, up_x) = (sr.right - aw / 2, sr.right - aw - px(3.0 * o.margin(), o.dpi) - aw / 2);
+            o.click(down_x, cy);
+            assert_eq!(o.nums["set:copy_key_gap_ms"], 0, "최소에서 더 안 내려간다");
+            for _ in 0..4 {
+                o.click(up_x, cy);
+            }
+            o.click(down_x, cy);
+            o.click(sr.left + 3, cy);
+            assert_eq!(o.nums["set:copy_key_gap_ms"], 6);
             let apply = o
                 .items
                 .iter()
@@ -3315,6 +3423,7 @@ mod render_test {
             let want = [
                 "league:Forbidden Rites",
                 "set:browser_site=global",
+                "set:copy_key_gap_ms=6",
                 "set:exit_with_game",
                 "set:mouse_button=mouse5",
                 "set:rank_by_ingame_rate",

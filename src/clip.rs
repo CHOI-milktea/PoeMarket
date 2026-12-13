@@ -3,7 +3,7 @@
 //! 작업 스레드에서 부른다 — 최대 수백 ms 기다리므로 메인 스레드에서 부르면 그동안 창·알림이 멈춘다.
 
 use std::ptr::{copy_nonoverlapping, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -107,26 +107,40 @@ fn send(events: &[INPUT]) {
     unsafe { SendInput(events.len() as u32, events.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
 }
 
-/// 키 사이 간격 — 게임이 한 프레임 안에 눌렀다 뗀 것을 놓치거나, C를 처리할 때 Ctrl이 이미 떼어져 있지 않게
-const KEY_GAP: Duration = Duration::from_millis(12);
+/// 키 사이 간격 ms (설정 copy_key_gap_ms, 0 = 한 번에) — 게임이 한 프레임 안에 눌렀다 뗀 C를 놓치거나,
+/// C를 볼 때 Ctrl을 아직 못 본 경우를 막는다
+static GAP_MS: AtomicU32 = AtomicU32::new(0);
+/// 설정 창 숫자 칸의 최대 (한 프레임이 길어도 30ms면 넉넉하다)
+pub const KEY_GAP_MAX: i32 = 30;
 
-/// 게임에 아이템 복사(Ctrl+C)를 보낸다: Ctrl↓ → C↓ → C↑ (사이마다 KEY_GAP). 게임이 앞에 없으면 아무것도
-/// 보내지 않는다 (다른 창에 Ctrl+C가 들어가면 위험). 돌려준 값이 true면 Ctrl을 우리가 눌렀다 —
-/// 복사가 끝난 뒤(클립보드가 바뀌거나 대기가 끝나면) release_ctrl로 뗀다.
+/// 설정 '복사 키 사이 간격' (copy_key_gap_ms, 기본 0)
+pub fn set_key_gap(ms: f64) {
+    GAP_MS.store(ms.clamp(0.0, KEY_GAP_MAX as f64) as u32, Ordering::Relaxed);
+}
+
+/// 게임에 아이템 복사(Ctrl+C)를 보낸다: Ctrl↓ C↓ C↑ (기본은 한 번에, copy_key_gap_ms가 있으면 사이마다 그만큼).
+/// 게임이 앞에 없으면 아무것도 보내지 않는다 (다른 창에 Ctrl+C가 들어가면 위험). 돌려준 값이 true면 Ctrl을
+/// 우리가 눌렀다 — 복사가 끝난 뒤(클립보드가 바뀌거나 대기가 끝나면) release_ctrl로 뗀다.
 ///
-/// 예전엔 Ctrl↓ C↓ C↑ Ctrl↑를 한 번의 SendInput에 몰아 보냈는데, 게임이 잠깐 늦으면(입력 칸 포커스 처리 등)
-/// C를 처리하는 때에 Ctrl이 이미 떼어져 맨 C로 받거나 눌렀다 뗀 C를 놓쳐 복사가 가끔 씹혔다.
-/// 키 사이를 띄우고 Ctrl을 복사가 끝날 때까지 누른 채로 두자 씹히지 않았다 (2026-12-13 사용자 시험).
+/// 예전엔 Ctrl↓ C↓ C↑ Ctrl↑를 한 번에 보내 게임이 잠깐 늦으면(입력 칸 포커스 처리 등) C를 처리하는 때에
+/// Ctrl이 이미 떼어져 맨 C로 받거나 복사가 가끔 씹혔다 → Ctrl은 복사가 끝날 때까지 누른 채로 (2026-12-13).
+/// 키 사이 간격은 그래도 씹힐 때 켜는 설정으로 (사용자 결정 — 기본은 대기 없이).
 /// Ctrl은 사용자가 누르고 있어도 항상 같이 보낸다 — '누르고 있으면 C만'으로 하면 그 찰나에 손을 떼는 순간
 /// 맨 C가 들어간다. Ctrl↑는 우리가 눌러 준 경우에만 — 사용자가 누르고 있는데 떼 주면 그 뒤로 Ctrl+클릭이 먹지 않는다.
 fn send_ctrl_c() -> Option<bool> {
     foreground_game()?;
     let held = unsafe { GetAsyncKeyState(VK_CONTROL as i32) } as u16 & 0x8000 != 0;
-    send(&[key(VK_CONTROL, false)]);
-    std::thread::sleep(KEY_GAP);
-    send(&[key(VK_C, false)]);
-    std::thread::sleep(KEY_GAP);
-    send(&[key(VK_C, true)]);
+    let gap = GAP_MS.load(Ordering::Relaxed);
+    if gap > 0 {
+        let gap = Duration::from_millis(gap as u64);
+        send(&[key(VK_CONTROL, false)]);
+        std::thread::sleep(gap);
+        send(&[key(VK_C, false)]);
+        std::thread::sleep(gap);
+        send(&[key(VK_C, true)]);
+    } else {
+        send(&[key(VK_CONTROL, false), key(VK_C, false), key(VK_C, true)]);
+    }
     Some(!held)
 }
 
