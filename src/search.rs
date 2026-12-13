@@ -942,18 +942,18 @@ pub fn defence_options(item: &ParsedItem) -> Vec<Opt> {
         .collect()
 }
 
-/// 경로석 보상 합계 속성 줄('무리 규모: +9% (augmented)') → 엔드게임 필터 (id, 줄 이름, 값).
+/// 경로석 보상 합계 속성 줄('무리 규모: +9% (augmented)') → 엔드게임 필터 (id, 줄 이름, 값, 단위 '%' 또는 '').
 /// 필터 이름과 줄 이름이 같거나, 필터 이름에서 앞의 '경로석 '을 뗀 것과 같거나('경로석 무리 규모' ↔ '무리 규모',
 /// '경로석 부활' ↔ '부활 횟수'의 앞부분), 도움말과 같으면('경로석 IIR' 도움말 '아이템 희귀도 증가') 잇는다.
 /// 2026-12-12 1.0 경로석 복사 글: 부활 횟수 · 무리 규모 · 몬스터 희귀도 · 몬스터 효율 · 경로석 출현 확률
-pub fn map_reward_targets(defs: &Defs, item: &ParsedItem) -> Vec<(String, String, f64)> {
+pub fn map_reward_targets(defs: &Defs, item: &ParsedItem) -> Vec<(String, String, f64, &'static str)> {
     if item.map_tier.is_none() {
         return Vec::new();
     }
     let flat = |s: &str| s.replace(' ', "");
     item.other_props
         .iter()
-        .filter_map(|(label, v)| {
+        .filter_map(|(label, v, unit)| {
             let l = flat(label);
             let (fid, ..) = defs.map_filters.iter().find(|(_, text, tip)| {
                 let t = flat(text);
@@ -962,13 +962,16 @@ pub fn map_reward_targets(defs: &Defs, item: &ParsedItem) -> Vec<(String, String
                 let tip_hit = !tip.is_empty() && (flat(tip) == l || (l.chars().count() >= 4 && flat(tip).starts_with(&l)));
                 t == l || short == l || tip_hit || (short.chars().count() >= 2 && l.starts_with(&short))
             })?;
-            Some((fid.clone(), label.clone(), *v))
+            Some((fid.clone(), label.clone(), *v, *unit))
         })
         .collect()
 }
 
 pub fn map_reward_options(defs: &Defs, item: &ParsedItem) -> Vec<Opt> {
-    map_reward_targets(defs, item).into_iter().map(|(fid, label, v)| (format!("mapf:{fid}"), format!("{label} {}+", comma0(v)), false)).collect()
+    map_reward_targets(defs, item)
+        .into_iter()
+        .map(|(fid, label, v, unit)| (format!("mapf:{fid}"), format!("{label} {}{unit}+", comma0(v)), false))
+        .collect()
 }
 
 pub fn dps_options(item: &ParsedItem) -> Vec<Opt> {
@@ -1856,7 +1859,7 @@ pub fn build_query_with(
             info.criteria.push(format!("{label} {} 이상{}", comma0(value), if q20 { " (20퀄 기준)" } else { "" }));
         }
     }
-    for (fid, label, value) in map_reward_targets(defs, item) {
+    for (fid, label, value, _) in map_reward_targets(defs, item) {
         if sel(&format!("mapf:{fid}")) {
             set_filter(&mut filters, "map_filters", &fid, json!({"min": value}));
             info.criteria.push(format!("{label} {} 이상", comma0(value)));

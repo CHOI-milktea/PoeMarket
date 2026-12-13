@@ -102,8 +102,8 @@ pub struct ParsedItem {
     pub energy_shield: Option<f64>,
     /// POE2 셉터 등 '정신력: 169' — 베이스와 정신력 옵션이 다 반영된 값
     pub spirit: Option<f64>,
-    /// 위에서 따로 읽지 않은 속성 줄 (이름, 처음 나오는 수) — 경로석 '무리 규모: +9% (augmented)' 같은 보상 합계
-    pub other_props: Vec<(String, f64)>,
+    /// 위에서 따로 읽지 않은 속성 줄 (이름, 처음 나오는 수, 수 뒤 단위 '%' 또는 '') — 경로석 '무리 규모: +9% (augmented)' 같은 보상 합계
+    pub other_props: Vec<(String, f64, &'static str)>,
     pub quality: u32,
     pub corrupted: bool,
     /// 두 번 타락 (corrupted도 참)
@@ -649,7 +649,11 @@ pub fn parse_with(text: &str, game: Game, l: &Labels) -> Result<ParsedItem, Unsu
                 }
                 _ => {
                     if let Some(v) = first_number(value) {
-                        item.other_props.push((label.to_string(), v));
+                        // 처음 나오는 수 바로 뒤가 %인가 ('+9% (augmented)' → %, '5' → 없음)
+                        let after = value.trim_start_matches(|c: char| !c.is_ascii_digit());
+                        let after = after.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ',');
+                        let unit = if after.starts_with('%') { "%" } else { "" };
+                        item.other_props.push((label.to_string(), v, unit));
                     }
                 }
             }
