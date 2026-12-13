@@ -682,7 +682,19 @@ pub fn item_category(defs: &Defs, item: &ParsedItem) -> Option<(String, String)>
             }
         }
     }
-    by_class.or_else(|| category_of(defs, &base))
+    by_class.or_else(|| category_of(defs, &base)).or_else(|| group_of_base(defs, &base))
+}
+
+/// 종류에 맞는 거래소 카테고리가 없으면 거래소 아이템 목록에서 그 베이스가 든 묶음(armour 등)이 카테고리면 그것.
+/// 타지: 거래소에 '타지' 카테고리가 없고 방패·버클러 어디에도 안 들어간다 — '견목 타지' 매물 2493개가 카테고리
+/// 없음·'모든 방어구'에선 그대로, 방패·버클러에선 0 (2026-12-13 카카오 실검색). 카테고리 없이 검색하면 옵션이 같은
+/// 다른 종류(투구 등)까지 섞인다.
+fn group_of_base(defs: &Defs, base: &str) -> Option<(String, String)> {
+    if base.is_empty() {
+        return None;
+    }
+    let group = defs.items.iter().find(|c| c.entries.iter().any(|e| e.type_ == base))?;
+    defs.categories.iter().find(|c| c.1 == group.id).map(|c| (c.1.clone(), c.2.clone()))
 }
 
 /// 카테고리 → 한 단계 위 묶음. 무기는 한손/양손, 나머지는 상위 그룹(모든 방어구 등).
@@ -1587,6 +1599,35 @@ fn fixed_filter(sid: &str, v: f64) -> Value {
     }
 }
 
+/// ※ 임시 땜빵 — 거래소에 타지 카테고리가 생기면 지울 것 (2026-12-13).
+///
+/// 거래소(카카오·국제 모두)에 '타지' 카테고리가 없고 방패·버클러 어디에도 안 들어간다 ('견목 타지' 2493개:
+/// 카테고리 없음·모든 방어구 = 2493, 방패·버클러 = 0, 카카오 실검색). 그래서 item_category가 '모든 방어구'로
+/// 잡는데(group_of_base), 그것만으론 옵션이 같은 투구·갑옷이 섞인다. 거래소엔 슬롯 필터도 없어서 대신:
+/// - 막기 1 이상 — 막기는 방패·버클러·타지에만 있다 (방패 슬롯)
+/// - 이 아이템에 방어도·회피가 둘 다 있으면 방어도·회피 1 이상도 — 게임 데이터(ArmourTypes)상 방어도+회피인
+///   방패류는 타지뿐 (버클러는 회피만, 문장 방패는 방어도+에너지 보호막, 탑 방패는 방어도만·일부 회피만)
+///   → 타지만 남는다. 룬숙련 덕망 있는 방어자 변형(방어 한 가지)은 막기만.
+/// 옵션 창에서 방어도·회피를 고르면 그 값(더 큰 최소값)이 아래 defence_targets에서 덮어쓴다.
+/// 거래소가 타지 카테고리를 만들면 category_of가 그걸 찾아 id가 'armour'가 아니게 되므로 여기는 저절로 안 탄다.
+fn targe_stopgap(item: &ParsedItem, category_id: &str, filters: &mut Map<String, Value>, info: &mut QueryInfo) {
+    if item.game != Game::Poe2 || category_id != "armour" {
+        return;
+    }
+    let is_targe = crate::labels::get(item.game).item_classes.get(&item.item_class).is_some_and(|id| id == "Targe");
+    if !is_targe {
+        return;
+    }
+    set_filter(filters, "equipment_filters", "block", json!({"min": 1}));
+    if item.armour.is_some_and(|v| v > 0.0) && item.evasion.is_some_and(|v| v > 0.0) {
+        set_filter(filters, "equipment_filters", "ar", json!({"min": 1}));
+        set_filter(filters, "equipment_filters", "ev", json!({"min": 1}));
+        info.criteria.push("타지만: 막기·방어도·회피 있는 방어구 (거래소에 타지 종류가 없어 임시로)".into());
+    } else {
+        info.criteria.push("방패류만: 막기 있는 방어구 (거래소에 타지 종류가 없어 임시로)".into());
+    }
+}
+
 /// 방어 수치 필터 묶음: POE1 armour_filters, POE2 equipment_filters
 fn defence_group(game: Game) -> &'static str {
     if game == Game::Poe1 { "armour_filters" } else { "equipment_filters" }
@@ -1691,6 +1732,7 @@ pub fn build_query_with(
             set_filter(&mut filters, "type_filters", "category", json!({"option": id}));
             info.title = text.clone();
             info.criteria = vec![format!("종류: {text}")];
+            targe_stopgap(item, &id, &mut filters, &mut info);
         }
     } else if sel("base") || selected.is_empty() {
         let base = base_of(defs, item);
@@ -3663,6 +3705,9 @@ mod dump {
             let (ggpk_env, en_file) = if game == Game::Poe2 { ("POE2_GGPK", "trade2.json") } else { ("POE1_GGPK", "trade.json") };
             let data = crate::client::extract(std::path::Path::new(&std::env::var(ggpk_env).unwrap()), game).unwrap();
             let labels = crate::labels::Labels::with_client(&data.labels);
+            let mut installed = crate::labels::Labels::with_client(&data.labels); // 앱처럼 (종류 id 표 등)
+            installed.item_classes = data.classes.clone();
+            crate::labels::install(game, installed);
             let sd = crate::statdesc::StatDesc::new(data.stats);
             // 영어 사전: EN_STATS 폴더가 있으면 그것, 없으면 캐시의 정의에 같이 있는 것
             let en = std::env::var("EN_STATS")
