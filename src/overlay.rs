@@ -9,7 +9,7 @@
 //! 커서가 창 밖으로 나가면 닫되, 커서 자리와 창 사이의 대각선 통로는 살려 둔다. [검색]을 눌러
 //! 내용이 짧아져도 방금까지 창이던 자리는 잠시 창 안으로 친다(유예 영역).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicPtr, Ordering};
 
@@ -344,6 +344,8 @@ pub struct Overlay {
     pending: Vec<Action>,
     /// 옵션 창의 용병 옵션 키 → 그룹 번호. 서로 다른 그룹을 둘 이상 고르면 [검색]이 [브라우저에서 열기]로
     merc_groups: HashMap<String, usize>,
+    /// 옵션 창의 고를 수 없는 줄 (거래소 검색 불가) — 회색 글씨·비활성 체크 상자, 눌러도 안 바뀐다
+    blocked: HashSet<String>,
     /// DirectWrite 글자 (만들지 못하면 None → GDI 글자)
     dw: Option<crate::dwtext::Dw>,
     /// 지금 아이템 창의 제목 색 (고유 아이템이면 고유 색) — 불러오는 중·시세·옵션·검색 결과 창 제목
@@ -676,6 +678,7 @@ impl Overlay {
                 content: Vec::new(),
                 pending: Vec::new(),
                 merc_groups: HashMap::new(),
+                blocked: HashSet::new(),
                 dw: crate::dwtext::Dw::new(),
                 title_color: GOLD,
                 dwm_round: round_corners(hwnd),
@@ -1721,7 +1724,9 @@ impl Overlay {
         mods: &[(String, String, bool, &'static str)],
         merc_groups: &[(String, usize)],
         conds: &HashMap<String, crate::search::Cond>,
+        blocked: &HashSet<String>,
     ) {
+        self.blocked = blocked.clone();
         // 무기면 맨 윗줄 오른쪽에 DPS (보기 전용)
         let head = match dps {
             Some((view, pick, key)) => Line::DpsTitle { title: title.into(), color: self.title_color, view, pick, key },
@@ -1767,6 +1772,10 @@ impl Overlay {
             }
             if *kind == "unknown" {
                 c.push(Line::Text(t.clone(), Font::Sm, DIM));
+                continue;
+            }
+            if blocked.contains(k) {
+                c.push(Line::Check { key: k.clone(), text: format!("{t} (거래소 검색 불가)"), on: false, color: DIM });
                 continue;
             }
             match conds.get(k) {
@@ -1920,6 +1929,7 @@ impl Overlay {
             return;
         };
         match self.items[idx].kind.clone() {
+            Kind::Check { key, .. } if self.blocked.contains(&key) => {} // 거래소 검색 불가 줄은 고를 수 없다
             Kind::Check { key, .. } => {
                 let group = self.groups.iter().find(|g| g.keys.contains(&key)).cloned();
                 let now = !self.checks.get(&key).copied().unwrap_or(false);
@@ -2126,7 +2136,9 @@ impl Overlay {
                         let bs = (line_h as f64 * 0.75).round() as i32;
                         let by = r.top + (line_h - bs) / 2 + 1;
                         let b = rect(r.left, by, r.left + bs, by + bs);
-                        round_rect(mem, b, px(2.5 * self.margin(), self.dpi) as f32, BOX, Some((BOX_LINE, false)));
+                        // 고를 수 없는 줄은 상자 테두리도 흐리게 (비활성)
+                        let line = if self.blocked.contains(key) { DIVIDER } else { BOX_LINE };
+                        round_rect(mem, b, px(2.5 * self.margin(), self.dpi) as f32, BOX, Some((line, false)));
                         if on {
                             // 체크 표시 — 그 줄의 글자색으로 (분열·인챈트 옵션은 그 색), 부드러운 선
                             let (l, t, s) = (b.left as f32, b.top as f32, bs as f32);
@@ -3078,7 +3090,7 @@ mod render_test {
         .into_iter()
         .collect();
         let hwnd = with(|o| {
-            o.show_options((300, 200), "죄인 삼각모", None, &scope, &options, &[], &mods, &[], &conds);
+            o.show_options((300, 200), "죄인 삼각모", None, &scope, &options, &[], &mods, &[], &conds, &HashSet::new());
             // 선택 줄마다 띠 (범위 1 + 옵션 2 + 고정 1 + 아이템 옵션 6 + 표식 1)
             assert_eq!(o.items.iter().filter(|it| matches!(it.kind, Kind::Band { plain: false, .. })).count(), 11);
             // 범위 선택지마다 상자 하나 (켜진 것만 그린다)
@@ -3349,7 +3361,7 @@ mod render_test {
                 }))
             .collect();
             o.set_title_color(title_color("고유")); // 깊은 심연은 고유 투구
-            o.show_options((100, 100), "깊은 심연", None, &[], &[], &[], &mods, &[], &conds);
+            o.show_options((100, 100), "깊은 심연", None, &[], &[], &[], &mods, &[], &conds, &HashSet::new());
             o.hide();
             let shot = |o: &Overlay, name: &str| save_bmp(o, &std::path::Path::new(&dir).join(name));
             shot(o, "cond_default.bmp");

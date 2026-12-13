@@ -588,7 +588,14 @@ fn match_mods(
                 if let Some(h) = found {
                     if !seen.contains(&h.sid) {
                         seen.insert(h.sid.clone());
-                        out.push((h.sid, lines[i].clone(), h.local, h.negated, h.value, h.alts));
+                        // 여러 줄 옵션의 값은 거래소 문장에서 '#'이 든 줄에서 — 첫 줄이 정해진 수일 수 있다
+                        // ('최근 4초 이내 명중을 튕겨내지 않은 경우 / … 방지하는 피해 +5%'는 5)
+                        let at = if len > 1 {
+                            t.text_of.get(&h.sid).and_then(|s| s.split('\n').position(|l| l.contains('#'))).filter(|&k| k < len).unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        out.push((h.sid, lines[i + at].clone(), h.local, h.negated, h.value, h.alts));
                     }
                     // 이미 건 스탯과 같은 줄도 대조는 된 것 — 못 찾은 줄로 치지 않는다
                     i += len;
@@ -1093,6 +1100,22 @@ fn enchant_groups(defs: &Defs, item: &ParsedItem, sd: Option<&StatDesc>) -> Vec<
 }
 
 /// 아이템이 실제로 가진 옵션 → (키, 표시 문구, 기본 선택, 종류)
+/// 옵션 창에서 고를 수 없게(비활성 체크 상자) 할 줄: 거래소 옵션과 어떤 변형으로도 잇지 못하는 것 —
+/// 고르면 검색이 '대조하지 못한 옵션'으로 막힌다 (일품 룬·알두르의 유산 같은 기능 룬처럼 거래소가 검색을 지원하지
+/// 않는 옵션, 2026-12-13 전수 점검). checked_query와 같은 기준 (로컬/전역 변형까지 다 해 본다)
+pub fn unsearchable_keys(defs: &Defs, item: &ParsedItem, mods: &[(String, String, bool, &'static str)]) -> HashSet<String> {
+    mods.iter()
+        .filter(|m| m.3 != "unknown")
+        .filter(|m| {
+            let sel: BTreeSet<String> = [m.0.clone()].into_iter().collect();
+            [Variant::Auto, Variant::Local, Variant::Global]
+                .into_iter()
+                .all(|v| !build_query(defs, item, &sel, "securable", v).1.unmatched.is_empty())
+        })
+        .map(|m| m.0.clone())
+        .collect()
+}
+
 pub fn mod_options(defs: &Defs, item: &ParsedItem) -> Vec<(String, String, bool, &'static str)> {
     let mut out = mod_options_with(defs, item, crate::statdesc::get(item.game).as_deref());
     // 유사 옵션 (합계): 아이템 옵션 다음, 표식·용병·분류 못 한 옵션 앞에
@@ -1205,6 +1228,45 @@ pub fn pseudo_totals(defs: &Defs, item: &ParsedItem) -> Vec<(usize, f64)> {
         .collect()
 }
 
+/// 꼬리표 옵션 줄(룬 …)을 옵션 하나씩으로 묶는다 → [(첫 줄 번호, 줄 수)] (거래소에 있는 꼬리표만).
+/// 한 옵션이 여러 줄인 룬(지콰니의 명제·아마나무의 응시·발현된 가능성·조각된 교활함)은 줄마다 '(rune)'이 붙어
+/// 한 줄씩은 거래소 옵션과 못 잇는다 (거래소 사전엔 줄바꿈 든 한 문장). 그래서 혼자서 못 잇는 줄만, 같은 꼬리표의
+/// 아래 줄과 합쳐(2~3줄) 거래소 옵션 하나로 이어질 때 묶는다 — 혼자 이어지는 줄은 그대로라 되던 검색은 안 바뀐다 (2026-12-13)
+fn tagged_groups(defs: &Defs, item: &ParsedItem, sd: Option<&StatDesc>) -> Vec<(usize, usize)> {
+    let en = (!defs.en_stats.is_empty()).then_some(&defs.en_stats);
+    let tm = &item.tagged_mods;
+    // 이 줄들이 거래소 옵션 하나로 (남는 줄 없이) 이어지나
+    let one = |tag: &str, lines: &[String]| {
+        let (m, missed) = match_mods(defs, tag, lines, &item.prop_labels, Variant::Auto, sd, en);
+        missed.is_empty() && m.len() == 1
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < tm.len() {
+        let tag = tm[i].0.as_str();
+        if !defs.stats.contains_key(tag) {
+            i += 1;
+            continue;
+        }
+        let mut len = 1;
+        if !one(tag, std::slice::from_ref(&tm[i].1)) {
+            for n in 2..=3.min(tm.len() - i) {
+                if tm[i..i + n].iter().any(|t| t.0 != tag) {
+                    break;
+                }
+                let lines: Vec<String> = tm[i..i + n].iter().map(|t| t.1.clone()).collect();
+                if one(tag, &lines) {
+                    len = n;
+                    break;
+                }
+            }
+        }
+        out.push((i, len));
+        i += len;
+    }
+    out
+}
+
 pub fn mod_options_with(defs: &Defs, item: &ParsedItem, sd: Option<&StatDesc>) -> Vec<(String, String, bool, &'static str)> {
     let mut out = Vec::new();
     // 삿된/바알 고유 속성은 기본 체크 (그 아이템의 값을 정하는 옵션)
@@ -1221,10 +1283,11 @@ pub fn mod_options_with(defs: &Defs, item: &ParsedItem, sd: Option<&StatDesc>) -
         out.push((format!("skill:{i}"), line.clone(), false, "skill"));
     }
     // 꼬리표 옵션(룬 …)은 게임 화면처럼 고정 속성과 일반 옵션 사이에. 거래소에 없는 꼬리표는 위 loose로 갔다
-    for (i, (tag, line)) in item.tagged_mods.iter().enumerate() {
-        if defs.stats.contains_key(tag) {
-            out.push((format!("tmod:{i}"), mod_label(std::slice::from_ref(line)), marked(line), tag_kind(tag).0));
-        }
+    // 여러 줄 룬은 한 칸으로 (키는 첫 줄 번호)
+    for (i, n) in tagged_groups(defs, item, sd) {
+        let tag = &item.tagged_mods[i].0;
+        let lines: Vec<String> = item.tagged_mods[i..i + n].iter().map(|t| t.1.clone()).collect();
+        out.push((format!("tmod:{i}"), mod_label(&lines), lines.iter().any(|l| marked(l)), tag_kind(tag).0));
     }
     let (groups, flags) = split_flags(defs, item, sd);
     for (i, g) in groups.iter().enumerate() {
@@ -1861,8 +1924,10 @@ pub fn build_query_with(
                 }
             }
             "tmod" => {
-                if let Some((tag, l)) = item.tagged_mods.get(i).filter(|(tag, _)| defs.stats.contains_key(tag)) {
-                    picked.push((tag.as_str(), vec![l.clone()], tag_kind(tag).1, key, None));
+                // 묶음의 첫 줄 번호만 (여러 줄 룬의 둘째 줄 이하는 첫 줄 묶음에 들어 있다)
+                if let Some(&(_, n)) = tagged_groups(defs, item, sd).iter().find(|g| g.0 == i) {
+                    let tag = item.tagged_mods[i].0.as_str();
+                    picked.push((tag, item.tagged_mods[i..i + n].iter().map(|t| t.1.clone()).collect(), tag_kind(tag).1, key, None));
                 }
             }
             // 합계 줄: 모든 접사에서 이 스탯 줄만

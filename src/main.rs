@@ -495,7 +495,11 @@ fn show_answer(it: Box<item::ParsedItem>, answer: engine::Answer, pos: (i32, i32
                 log!("  분류 못 한 옵션 줄 (검색 안 함): {unknown:?}");
             }
             let merc = search::merc_group_keys(&it);
-            overlay::with(|o| o.show_options(pos, &title, dps, &scope, &opts, &radio, &mods, &merc, &conds));
+            let blocked = search::unsearchable_keys(d, &it, &mods);
+            if !blocked.is_empty() {
+                log!("  거래소 검색 불가 옵션 (고를 수 없게): {}개", blocked.len());
+            }
+            overlay::with(|o| o.show_options(pos, &title, dps, &scope, &opts, &radio, &mods, &merc, &conds, &blocked));
             with(|s| s.current = Some(it));
         }
     }
