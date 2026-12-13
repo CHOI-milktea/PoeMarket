@@ -3,6 +3,7 @@
 //! 작업 스레드에서 부른다 — 최대 수백 ms 기다리므로 메인 스레드에서 부르면 그동안 창·알림이 멈춘다.
 
 use std::ptr::{copy_nonoverlapping, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,8 @@ use windows_sys::Win32::System::DataExchange::{
 };
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     MAPVK_VK_TO_VSC, VK_CONTROL,
@@ -100,24 +103,37 @@ fn key(vk: u16, up: bool) -> INPUT {
     }
 }
 
-/// 게임에 아이템 복사(Ctrl+C)를 보낸다. 게임이 앞에 없으면 아무것도 보내지 않는다
-/// (다른 창에 Ctrl+C가 들어가면 위험).
-///
-/// Ctrl은 사용자가 누르고 있어도 항상 같이 보낸다 — '누르고 있으면 C만'으로 하면 그 찰나에
-/// 손을 떼는 순간 맨 C가 들어가 상태창이 열린다. 한 번의 SendInput에 Ctrl↓ C↓ C↑를 함께
-/// 넣으면 끼어들 틈이 없다. Ctrl↑는 우리가 눌러 준 경우에만 — 사용자가 누르고 있는데 떼 주면
-/// 그 뒤로 Ctrl+클릭이 먹지 않는다. 판단은 주입 '전' 상태로 한다.
-fn send_ctrl_c() -> bool {
-    if foreground_game().is_none() {
-        return false;
-    }
-    let held = unsafe { GetAsyncKeyState(VK_CONTROL as i32) } as u16 & 0x8000 != 0;
-    let mut events = vec![key(VK_CONTROL, false), key(VK_C, false), key(VK_C, true)];
-    if !held {
-        events.push(key(VK_CONTROL, true));
-    }
+fn send(events: &[INPUT]) {
     unsafe { SendInput(events.len() as u32, events.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
-    true
+}
+
+/// 키 사이 간격 — 게임이 한 프레임 안에 눌렀다 뗀 것을 놓치거나, C를 처리할 때 Ctrl이 이미 떼어져 있지 않게
+const KEY_GAP: Duration = Duration::from_millis(12);
+
+/// 게임에 아이템 복사(Ctrl+C)를 보낸다: Ctrl↓ → C↓ → C↑ (사이마다 KEY_GAP). 게임이 앞에 없으면 아무것도
+/// 보내지 않는다 (다른 창에 Ctrl+C가 들어가면 위험). 돌려준 값이 true면 Ctrl을 우리가 눌렀다 —
+/// 복사가 끝난 뒤(클립보드가 바뀌거나 대기가 끝나면) release_ctrl로 뗀다.
+///
+/// 예전엔 Ctrl↓ C↓ C↑ Ctrl↑를 한 번의 SendInput에 몰아 보냈는데, 게임이 잠깐 늦으면(입력 칸 포커스 처리 등)
+/// C를 처리하는 때에 Ctrl이 이미 떼어져 맨 C로 받거나 눌렀다 뗀 C를 놓쳐 복사가 가끔 씹혔다.
+/// 키 사이를 띄우고 Ctrl을 복사가 끝날 때까지 누른 채로 두자 씹히지 않았다 (2026-12-13 사용자 시험).
+/// Ctrl은 사용자가 누르고 있어도 항상 같이 보낸다 — '누르고 있으면 C만'으로 하면 그 찰나에 손을 떼는 순간
+/// 맨 C가 들어간다. Ctrl↑는 우리가 눌러 준 경우에만 — 사용자가 누르고 있는데 떼 주면 그 뒤로 Ctrl+클릭이 먹지 않는다.
+fn send_ctrl_c() -> Option<bool> {
+    foreground_game()?;
+    let held = unsafe { GetAsyncKeyState(VK_CONTROL as i32) } as u16 & 0x8000 != 0;
+    send(&[key(VK_CONTROL, false)]);
+    std::thread::sleep(KEY_GAP);
+    send(&[key(VK_C, false)]);
+    std::thread::sleep(KEY_GAP);
+    send(&[key(VK_C, true)]);
+    Some(!held)
+}
+
+fn release_ctrl(pressed: bool) {
+    if pressed {
+        send(&[key(VK_CONTROL, true)]);
+    }
 }
 
 // ---------------- 복사 대기 ----------------
@@ -148,9 +164,16 @@ pub enum Copied {
 
 fn copy_once() -> Copied {
     let before = unsafe { GetClipboardSequenceNumber() };
-    if !send_ctrl_c() {
+    let Some(pressed) = send_ctrl_c() else {
         return Copied::Unknown;
-    }
+    };
+    let got = wait_copy(before);
+    release_ctrl(pressed);
+    got
+}
+
+/// 클립보드가 바뀌기를 기다린다 (Ctrl은 누른 채로)
+fn wait_copy(before: u32) -> Copied {
     let start = Instant::now();
     let deadline = Duration::from_secs_f64(copy_timeout());
     while start.elapsed() < deadline {
@@ -172,23 +195,55 @@ fn copy_once() -> Copied {
     Copied::Empty
 }
 
+// ---------------- 컨트롤러 사용 (config.json controller_copy — 설정 창엔 없고 파일에서만 켠다) ----------------
+
+/// 컨트롤러로 게임 입력 포커스가 다른 곳(검색 칸 등)에 가 있으면 게임이 커서 아래 아이템 정보를 내려 두어
+/// 복사에 답하지 않는다 — 마우스를 움직여 아이템 정보를 다시 띄워야 복사된다 (2026-12-13 사용자 확인).
+/// 켜 두면 복사가 안 됐을 때 커서를 화면 왼쪽 위(0, 0)로 보냈다가 제자리로 돌려놓고 한 번 더 복사한다
+/// (조금 옮기는 것으로는 아이템 정보가 다시 뜨지 않는다 — 아이템에서 완전히 벗어나야).
+static NUDGE: AtomicBool = AtomicBool::new(false);
+/// 옮긴 뒤·돌려놓은 뒤 게임이 커서를 보고 아이템 정보를 다시 띄울 때까지
+const NUDGE_WAIT: Duration = Duration::from_millis(50);
+
+pub fn set_nudge(on: bool) {
+    NUDGE.store(on, Ordering::Relaxed);
+}
+
+/// 커서를 (0, 0)에 보냈다가 제자리로 — SetCursorPos로 위치만 바꾼다 (2026-12-13 사용자 시험에서 이걸로 됨)
+fn nudge_cursor() {
+    let mut pt = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut pt) } == 0 {
+        return;
+    }
+    unsafe { SetCursorPos(0, 0) };
+    std::thread::sleep(NUDGE_WAIT);
+    unsafe { SetCursorPos(pt.x, pt.y) };
+    std::thread::sleep(NUDGE_WAIT);
+}
+
+/// 복사해 본다 (게임이 늦게 답하면 보류일 때만 잠깐 더)
+fn try_copy() -> Option<String> {
+    for _ in 0..4 {
+        match copy_once() {
+            Copied::Item(t) => return Some(t),
+            Copied::Empty => return None,
+            Copied::Unknown => std::thread::sleep(Duration::from_millis(40)),
+        }
+    }
+    None
+}
+
 /// 커서 아래 아이템 텍스트. 사용자의 클립보드는 원래대로 돌려 둔다.
 pub fn item_under_cursor() -> Option<String> {
     if foreground_game().is_none() {
         return None; // 게임이 앞에 있을 때만 (다른 창에 Ctrl+C 금지)
     }
     let saved = read_text();
-    let mut got = None;
-    for _ in 0..4 {
-        // 게임이 늦게 답하는 경우가 있어 잠깐 더 본다 (보류일 때만 다시)
-        match copy_once() {
-            Copied::Item(t) => {
-                got = Some(t);
-                break;
-            }
-            Copied::Empty => break,
-            Copied::Unknown => std::thread::sleep(Duration::from_millis(40)),
-        }
+    let mut got = try_copy();
+    if got.is_none() && NUDGE.load(Ordering::Relaxed) && foreground_game().is_some() {
+        nudge_cursor();
+        got = try_copy();
+        crate::log!("컨트롤러 복사: 커서를 구석에 보냈다가 다시 복사 → {}", if got.is_some() { "됨" } else { "안 됨" });
     }
     if !saved.is_empty() {
         set_text(&saved);

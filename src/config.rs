@@ -45,6 +45,8 @@ fn defaults() -> Map<String, Value> {
         "exit_with_game": false,
         "startup_notification": true,
         "update_check": true,
+        // 컨트롤러 사용: 복사가 안 되면 커서를 (0, 0)에 보냈다 돌려놓고 다시 복사 — 설정 창엔 없고 이 파일에서만 켠다
+        "controller_copy": false,
         "font_scale": 1.0,
         "result_count": 10,
         "search_status": "securable",

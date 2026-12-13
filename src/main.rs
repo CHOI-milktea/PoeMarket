@@ -409,6 +409,7 @@ fn apply_settings(keys: &std::collections::BTreeSet<String>) {
             put(name, serde_json::json!(on), format!("{name} = {on}"));
         }
         mouse::set_button(&s.cfg.str("mouse_button"));
+        clip::set_nudge(s.cfg.bool("controller_copy"));
         if let Some(e) = ENGINE.get() {
             e.set_search_cfg(&s.cfg);
         }
@@ -750,6 +751,7 @@ fn main() {
     let _ = ENGINE.set(eng);
     let button = cfg.str("mouse_button");
     mouse::set_button(&button);
+    clip::set_nudge(cfg.bool("controller_copy"));
 
     let main = create_main_window();
     if main.is_null() {
