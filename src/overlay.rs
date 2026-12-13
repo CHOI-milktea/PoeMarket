@@ -1876,7 +1876,7 @@ impl Overlay {
         c.push(check("update_check", "켤 때 새 버전 확인", v.update_check));
         c.push(Line::Stepper {
             key: "set:copy_key_gap_ms".into(),
-            text: "복사 키 사이 간격 (복사가 가끔 안 될 때)".into(),
+            text: "복사 키 사이 간격".into(),
             value: v.copy_key_gap_ms,
             min: 0,
             max: crate::clip::KEY_GAP_MAX,
