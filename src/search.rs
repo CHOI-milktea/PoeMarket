@@ -958,7 +958,9 @@ pub fn map_reward_targets(defs: &Defs, item: &ParsedItem) -> Vec<(String, String
             let (fid, ..) = defs.map_filters.iter().find(|(_, text, tip)| {
                 let t = flat(text);
                 let short = flat(text.strip_prefix("경로석 ").unwrap_or(text));
-                t == l || short == l || (!tip.is_empty() && flat(tip) == l) || (short.chars().count() >= 2 && l.starts_with(&short))
+                // 설명이 줄 이름으로 시작해도: '아이템 희귀도: +28%' ↔ 필터 '경로석 IIR'(설명 '아이템 희귀도 증가'), 2026-12-13 실제 복사 글
+                let tip_hit = !tip.is_empty() && (flat(tip) == l || (l.chars().count() >= 4 && flat(tip).starts_with(&l)));
+                t == l || short == l || tip_hit || (short.chars().count() >= 2 && l.starts_with(&short))
             })?;
             Some((fid.clone(), label.clone(), *v))
         })
