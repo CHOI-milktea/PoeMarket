@@ -113,7 +113,7 @@ Path of Exile 1·2 **한글 클라이언트**용 시세 확인 오버레이입�
 | `startup_notification` | `true` | 켤 때 알림 풍선 |
 | `update_check` | `true` | 켤 때 새 버전 확인 (GitHub 접속). `false`면 알림 영역 메뉴로 누를 때만. 켤 때 묻는 창에서 **아니요**를 누르면 `false`가 됩니다 |
 | `font_scale` | `1.0` | 글자 크기 (휠로 바꾸면 여기 남음) |
-| `copy_key_gap_ms` | `0` | 복사 키(Ctrl·C) 사이 간격(ms, 0~30). 조회할 때 복사가 가끔 안 되면 설정 창 숫자 칸의 ▲로 조금씩(예: 10~12) 올려 보세요 |
+| `copy_key_gap_ms` | `0` | 복사 키(Ctrl·C) 사이 간격(ms, 0–30). 조회할 때 복사가 가끔 안 되면 설정 창 숫자 칸의 ▲로 조금씩(예: 10–12) 올려 보세요 |
 | `controller_copy` | `false` | 컨트롤러로 할 때: 복사가 안 되면 커서를 화면 구석에 보냈다 돌려놓고 다시 복사 (컨트롤러 포커스가 검색 칸에 있으면 게임이 복사를 안 해 줄 때가 있어서). 설정 창엔 없고 이 파일에서만 켭니다 |
 | `result_count` | `10` | 검색 결과에 보여 줄 매물 수 |
 | `search_status` | `"securable"` | 거래소 매물 조건: `securable` 즉시 구입 / `online` 직접 거래 / `available` 둘 다 / `any` 전체 |
