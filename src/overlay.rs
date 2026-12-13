@@ -1868,7 +1868,7 @@ impl Overlay {
         c.push(check("rank_by_ingame_rate", "인게임 시세로 환산해 싼 순으로 다시 정렬", v.rank));
 
         section(&mut c, "「브라우저에서 열기」로 열 거래소");
-        c.push(radio("browser_site", &v.browser_site, &pairs(&[("kakao", "카카오 거래소"), ("global", "국제 거래소 (스팀)")])));
+        c.push(radio("browser_site", &v.browser_site, &pairs(&[("kakao", "카카오 거래소"), ("global", "국제 거래소")])));
 
         section(&mut c, "기타");
         c.push(check("exit_with_game", "게임을 끄면 같이 종료", v.exit_with_game));
