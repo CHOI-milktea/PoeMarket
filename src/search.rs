@@ -2859,6 +2859,9 @@ pub fn web_url(game: Game, league: &str, qid: &str, query: &Value, global: bool)
     format!("{BASE}/trade2/search/{realm}{lg}/{qid}")
 }
 
+/// POE2 검색에서 받아 온 매물 중 1카오스 매물이 이만큼 있으면 엑잘 가격 매물만 다시 검색한다 (run_search)
+const CHAOS_FLOOD: usize = 5;
+
 /// 매물을 기준 화폐로 환산해 실제로 싼 순으로 다시 세운다. 거래소 서버의 가격 정렬은 자체
 /// 환율표를 써서 실시간 시세를 못 따라간다 (POE2에서 카오스가 엑잘보다 비싼데도 싸 보이던 이유).
 /// 환산할 수 없는 화폐는 서버 순서 그대로 뒤에 남긴다.
@@ -2976,7 +2979,7 @@ pub fn run_search(
             };
         }
     }
-    let Some((qid, ids, total)) = found else {
+    let Some((mut qid, ids, mut total)) = found else {
         return Err(query_error.unwrap_or_else(|| NetError::Other("검색 실패".into())));
     };
     let want = cfg.result_count.max(1);
@@ -2988,6 +2991,26 @@ pub fn run_search(
         pool = pool.max(30);
     }
     let mut listings = fetch(http, item.game, &qid, &ids[..pool.min(ids.len())])?;
+    // POE2: 거래소의 가격 정렬은 자체 환율표를 써서 1카오스 매물이 맨 앞을 채운다 (실제로는 1카오스 ≈ 4엑잘,
+    // 2026-12-13 화폐거래소 집계) → 받아 온 매물에 1카오스가 CHAOS_FLOOD개 이상이면 엑잘 가격 매물만 다시
+    // 검색해 싼 순으로 보여 준다. 엑잘 매물이 없으면 처음 결과 그대로 (사용자 결정 2026-12-13)
+    if item.game == Game::Poe2 {
+        let ones = listings.iter().filter(|l| l.currency == "chaos" && l.amount <= 1.0).count();
+        if ones >= CHAOS_FLOOD {
+            let mut eq = query.clone();
+            eq["query"]["filters"]["trade_filters"]["filters"]["price"] = json!({"option": "exalted"});
+            if let Ok((eqid, eids, etotal)) = search(http, item.game, league, &eq) {
+                if etotal > 0 {
+                    listings = fetch(http, item.game, &eqid, &eids[..pool.min(eids.len())])?;
+                    let sep = if info.note.is_empty() { "" } else { " · " };
+                    info.note = format!("{}{sep}1카오스 매물이 {ones}개라 엑잘 가격 매물만 (전체 {total}개 중 {etotal}개)", info.note);
+                    qid = eqid;
+                    total = etotal;
+                    query = eq;
+                }
+            }
+        }
+    }
     if exact {
         let before = listings.len();
         listings.retain(|l| l.type_line.is_empty() || l.type_line == item.name);
