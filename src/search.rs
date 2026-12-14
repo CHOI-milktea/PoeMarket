@@ -1217,7 +1217,7 @@ fn sum_rows(defs: &Defs, item: &ParsedItem, sd: Option<&StatDesc>) -> Vec<(Strin
 /// 옵션 줄마다 지금 수치로 검색 조건을 만들어 본 값을 스탯 번호별로 모아 규칙표(pseudo.rs)대로 더한다.
 /// 옵션 구역(명시·고정·분열·인챈트·룬·제작 …)은 가리지 않는다 — 거래소도 다 더한다
 /// 합쳐질 때만 만든다 (2026-12-09 사용자 요청): 들어가는 옵션 줄이 2개 이상이어야 한다 — 옵션 한 줄뿐이면
-/// 그 줄을 체크하면 되니 유사 줄은 군더더기다. 로컬 옵션(pseudo::LOCAL — 방어구 '에너지 보호막 최대치 +#'는
+/// 그 줄을 체크하면 되니 유사 줄은 군더더기다. 단 원소 저항은 한 줄이어도 만든다 (pseudo::SINGLE_LINE_OK). 로컬 옵션(pseudo::LOCAL — 방어구 '에너지 보호막 최대치 +#'는
 /// 속성 줄 '에너지 보호막 N+'로 검색된다)은 줄 수에 안 센다. 고유 아이템은 만들지 않는다 (옵션별 지금 수치로 검색).
 pub fn pseudo_totals(defs: &Defs, item: &ParsedItem) -> Vec<(usize, f64)> {
     if item.rarity == "고유" {
@@ -1254,7 +1254,8 @@ pub fn pseudo_totals(defs: &Defs, item: &ParsedItem) -> Vec<(usize, f64)> {
         .filter(|(_, r)| r.poe2 || poe1)
         .filter(|(_, r)| {
             let joined = |l: &HashMap<String, f64>| crate::pseudo::total(r, poe1, |s| l.get(s).copied().filter(|_| !crate::pseudo::LOCAL.contains(&s))).is_some();
-            lines.iter().filter(|l| joined(l)).count() >= 2
+            let need = if crate::pseudo::SINGLE_LINE_OK.contains(&r.id) { 1 } else { 2 };
+            lines.iter().filter(|l| joined(l)).count() >= need
         })
         .filter_map(|(i, r)| crate::pseudo::total(r, poe1, |s| vals.get(s).copied()).filter(|t| *t != 0.0).map(|t| (i, t)))
         .collect()

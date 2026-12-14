@@ -13,8 +13,8 @@ pub struct Rule {
     pub poe2: bool,
     /// 거래소에 이 유사 옵션이 없어 가중 합계 묶음({"type":"weight"})으로 건다 — parts의 스탯 × 배수의 합.
     /// id는 거래소 id가 아니라 이름표(설정의 방향 기억에만 쓴다)
-    /// 능력치에서 더 들어가는 것 — 게임마다 배수가 다르다 (POE1 ½: 힘 2당 생명력 1 / POE2 ×2: 힘 1당 생명력 2)
     pub weighted: bool,
+    /// 능력치에서 더 들어가는 것 — 게임마다 배수가 다르다 (POE1 ½: 힘 2당 생명력 1 / POE2 ×2: 힘 1당 생명력 2)
     pub attrs: &'static [&'static str],
     pub parts: &'static [(&'static str, f64)],
 }
@@ -38,6 +38,9 @@ const LOCAL_ES: &str = "stat_4052037485"; // 에너지 보호막 최대치 +# (�
 /// 아이템 자신의 수치를 올리는 로컬 옵션. 합계에는 들어가지만 유사 옵션 줄을 만들 때 줄 수에 안 센다
 /// (방어구 '에너지 보호막 최대치 +#'는 이미 속성 줄 '에너지 보호막 N+'로 검색된다 — 2026-12-09 사용자 요청)
 pub const LOCAL: &[&str] = &[LOCAL_ES];
+/// 들어가는 옵션이 한 줄뿐이어도 유사 줄을 만드는 규칙 (나머지는 두 줄 이상일 때만 — search.rs pseudo_totals).
+/// 원소 저항은 한 줄짜리라도 총합으로 찾아야 다른 원소로 나뉜 같은 값어치 매물이 잡힌다 (2026-12-14 사용자 요청)
+pub const SINGLE_LINE_OK: &[&str] = &["pseudo.pseudo_total_elemental_resistance"];
 // 능력치 (생명력·마나 합계에 — POE1 절반, POE2 두 배)
 const STR: &str = "stat_4080418644"; // 힘 +#
 const INT: &str = "stat_328541901"; // 지능 +#
