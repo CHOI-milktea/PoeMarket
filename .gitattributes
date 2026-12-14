@@ -1,0 +1,11 @@
+# 줄끝: 글 파일은 모두 LF, 배치 파일만 CRLF (cmd는 LF면 goto·레이블이 깨질 수 있다)
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 그림·실행 파일·동영상은 바꾸지 않는다
+*.png binary
+*.gif binary
+*.ico binary
+*.exe binary
+*.mp4 binary
