@@ -2937,8 +2937,15 @@ pub fn web_url(game: Game, league: &str, qid: &str, query: &Value, global: bool)
     format!("{BASE}/trade2/search/{realm}{lg}/{qid}")
 }
 
-/// POE2 검색에서 받아 온 매물 중 1카오스 매물이 이만큼 있으면 엑잘 가격 매물만 다시 검색한다 (run_search)
-const CHAOS_FLOOD: usize = 5;
+/// POE2 검색은 가격 화폐를 이 둘로 나눠 동시에 검색해 섞는다 (run_search): 거래소 '즉시 구입 가격' 선택지 id
+const POE2_PRICE_SPLIT: [&str; 2] = ["exalted_divine", "chaos"];
+
+/// 쿼리에 '즉시 구입 가격' 화폐 조건을 더한 것
+fn with_price(query: &Value, option: &str) -> Value {
+    let mut q = query.clone();
+    q["query"]["filters"]["trade_filters"]["filters"]["price"] = json!({"option": option});
+    q
+}
 
 /// 매물을 기준 화폐로 환산해 실제로 싼 순으로 다시 세운다. 거래소 서버의 가격 정렬은 자체
 /// 환율표를 써서 실시간 시세를 못 따라간다 (POE2에서 카오스가 엑잘보다 비싼데도 싸 보이던 이유).
@@ -3020,22 +3027,38 @@ pub fn run_search(
 ) -> Result<SearchResult, NetError> {
     let status = cfg.status.as_str();
     let (mut query, mut info) = checked_query(defs, item, selected, status)?;
-    let mut found: Option<(String, Vec<String>, u64)> = None;
+    // 검색 한 번 = 매물 목록 묶음들 [(검색 id, 매물 id들, 매물 수)]. POE2는 거래소의 가격 정렬이 자체 환율표를 써서
+    // 실제 시세와 어긋난다 (1카오스 ≈ 4엑잘인데 카오스 매물이 앞을 채운다, 2026-12-13 화폐거래소 집계) → 가격 화폐를
+    // 둘로 나눠 동시에 검색하고(엑잘티드 오브 및 신성한 오브 / 카오스 오브) 받아 온 매물을 인게임 시세로 환산해 섞는다.
+    // 그 밖의 화폐로 올린 매물은 빠진다 (사용자 결정 2026-12-14 — 확인하고 다시 검색하면 순차 두 번이라 느렸다)
+    let split = item.game == Game::Poe2;
+    let run = |q: &Value| -> Result<Vec<(String, Vec<String>, u64)>, NetError> {
+        if !split {
+            return Ok(vec![search(http, item.game, league, q)?]);
+        }
+        let qs: Vec<Value> = POE2_PRICE_SPLIT.iter().map(|opt| with_price(q, opt)).collect();
+        std::thread::scope(|s| {
+            let hs: Vec<_> = qs.iter().map(|q| s.spawn(move || search(http, item.game, league, q))).collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(NetError::Other("검색 스레드 오류".into())))).collect()
+        })
+    };
+    let count = |parts: &[(String, Vec<String>, u64)]| parts.iter().map(|p| p.2).sum::<u64>();
+    let mut found: Option<Vec<(String, Vec<String>, u64)>> = None;
     let mut query_error: Option<NetError> = None;
     // 즉시 구입 매물이 없으면 직접 거래로 넘어가지 않고 '없음'으로 끝낸다
-    match search(http, item.game, league, &query) {
+    match run(&query) {
         Ok(r) => found = Some(r),
         Err(e @ NetError::Query(_)) => query_error = Some(e),
         Err(e) => return Err(e),
     }
     // 로컬/전역 옵션 판단이 틀렸을 수 있으니, 결과가 0이면 반대 변형으로 한 번 더
     // (용병 소환장엔 로컬 옵션이 없다 — 다시 만들면 위에서 합친 용병 그룹이 되살아날 뿐)
-    if found.as_ref().is_some_and(|f| f.2 == 0) && item.merc_build.is_empty() {
+    if found.as_ref().is_some_and(|f| count(f) == 0) && item.merc_build.is_empty() {
         let alt = if info.used_local { Variant::Global } else { Variant::Local };
         let (aq, ai) = build_query(defs, item, selected, status, alt);
         if aq != query {
-            if let Ok(r) = search(http, item.game, league, &aq) {
-                if r.2 > 0 {
+            if let Ok(r) = run(&aq) {
+                if count(&r) > 0 {
                     found = Some(r);
                     query = aq;
                     info = ai;
@@ -3046,7 +3069,7 @@ pub fn run_search(
     // 거래소 등록 형식과 다른 이름(신규 아이템 등)은 유사 검색으로
     if found.is_none() && !matches!(item.rarity.as_str(), "희귀" | "일반") {
         let q = json!({"query": {"status": {"option": status}, "term": item.search_label()}, "sort": {"price": "asc"}});
-        if let Ok(r) = search(http, item.game, league, &q) {
+        if let Ok(r) = run(&q) {
             found = Some(r);
             query = q;
             info = QueryInfo {
@@ -3057,37 +3080,28 @@ pub fn run_search(
             };
         }
     }
-    let Some((mut qid, ids, mut total)) = found else {
+    let Some(parts) = found else {
         return Err(query_error.unwrap_or_else(|| NetError::Other("검색 실패".into())));
     };
+    let total = count(&parts);
     let want = cfg.result_count.max(1);
-    let mut pool = if cfg.rank { want.max(cfg.price_pool) } else { want };
+    let mut pool = if cfg.rank || split { want.max(cfg.price_pool) } else { want };
     // 희귀도 없는 아이템은 등급마다 이름이 다르다 — 접두어 없는 가운데 등급은 다른 등급까지
     // 잡히므로 받아온 매물의 실제 이름으로 거른다 (걸러져 모자랄 수 있어 조금 더 받는다).
     let exact = item.rarity.is_empty() && !item.name.is_empty() && query["query"].get("type").is_some();
     if exact {
         pool = pool.max(30);
     }
-    let mut listings = fetch(http, item.game, &qid, &ids[..pool.min(ids.len())])?;
-    // POE2: 거래소의 가격 정렬은 자체 환율표를 써서 1카오스 매물이 맨 앞을 채운다 (실제로는 1카오스 ≈ 4엑잘,
-    // 2026-12-13 화폐거래소 집계) → 받아 온 매물에 1카오스가 CHAOS_FLOOD개 이상이면 엑잘 가격 매물만 다시
-    // 검색해 싼 순으로 보여 준다. 엑잘 매물이 없으면 처음 결과 그대로 (사용자 결정 2026-12-13)
-    if item.game == Game::Poe2 {
-        let ones = listings.iter().filter(|l| l.currency == "chaos" && l.amount <= 1.0).count();
-        if ones >= CHAOS_FLOOD {
-            let mut eq = query.clone();
-            eq["query"]["filters"]["trade_filters"]["filters"]["price"] = json!({"option": "exalted"});
-            if let Ok((eqid, eids, etotal)) = search(http, item.game, league, &eq) {
-                if etotal > 0 {
-                    listings = fetch(http, item.game, &eqid, &eids[..pool.min(eids.len())])?;
-                    let sep = if info.note.is_empty() { "" } else { " · " };
-                    info.note = format!("{}{sep}1카오스 매물이 {ones}개라 엑잘 가격 매물만 (전체 {total}개 중 {etotal}개)", info.note);
-                    qid = eqid;
-                    total = etotal;
-                    query = eq;
-                }
-            }
-        }
+    // 묶음마다 앞쪽 매물을 (동시에) 받아 한데 모은다
+    let fetched: Vec<Vec<Listing>> = std::thread::scope(|s| {
+        let hs: Vec<_> =
+            parts.iter().map(|(qid, ids, _)| s.spawn(move || fetch(http, item.game, qid, &ids[..pool.min(ids.len())]))).collect();
+        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(NetError::Other("매물 받기 스레드 오류".into())))).collect::<Result<_, _>>()
+    })?;
+    let mut listings: Vec<Listing> = fetched.into_iter().flatten().collect();
+    if split {
+        let sep = if info.note.is_empty() { "" } else { " · " };
+        info.note = format!("{}{sep}엑잘·디바인 가격 {}개 + 카오스 가격 {}개 (다른 화폐 매물은 뺌)", info.note, parts[0].2, parts[1].2);
     }
     if exact {
         let before = listings.len();
@@ -3098,7 +3112,8 @@ pub fn run_search(
             info.note = format!("{}{sep}이름이 다른 등급 {dropped}개 제외 (총 매물 수에는 포함)", info.note);
         }
     }
-    if cfg.rank {
+    // 화폐를 나눠 받은 것은 섞어야 하므로 늘 환산해 세운다
+    if cfg.rank || split {
         listings = rank_listings(prices, item.game, listings);
     }
     listings.truncate(want);
@@ -3117,7 +3132,14 @@ pub fn run_search(
         league: league.to_string(),
         total,
         listings,
-        web_url: if kakao_blind { String::new() } else { web_url(item.game, league, &qid, &query, cfg.global_site) },
+        // 화폐를 나눠 검색했으면 브라우저는 나누기 전 조건 그대로 (쿼리째)
+        web_url: if kakao_blind {
+            String::new()
+        } else if split {
+            query_url(item.game, league, &query, cfg.global_site)
+        } else {
+            web_url(item.game, league, &parts[0].0, &query, cfg.global_site)
+        },
         note: info.note,
         status_text: status_text(status),
         criteria: info.criteria,
