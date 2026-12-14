@@ -130,6 +130,7 @@ foreach ($text in $groups.Keys) {
     [void]$sb.AppendLine($text)
 }
 
-$body = $sb.ToString() -replace "`r`n", "`n" -replace "`n", "`r`n"
+# 줄끝은 LF (저장소 규칙, .gitattributes)
+$body = $sb.ToString() -replace "`r`n", "`n"
 [IO.File]::WriteAllText($Out, $body, (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "Wrote $Out ($($crates.Count) crates, $($groups.Count) license texts)"
