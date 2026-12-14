@@ -255,6 +255,9 @@ struct Group {
 }
 
 /// 화면 하나를 만드는 순서 — 글자 크기를 바꾸면 같은 내용을 다시 그리는 데 쓴다.
+/// 옵션 창 맨 위에서 한 줄에 나란히 놓는 짧은 체크 칸
+const ROW_KEYS: [&str; 2] = ["ilvl", "rarity_magic"];
+
 #[derive(Clone)]
 pub enum Line {
     Text(String, Font, COLORREF),
@@ -284,6 +287,8 @@ pub enum Line {
     },
     /// 가로 한 줄 선택지 (하나만). required면 끌 수 없다
     Radio { entries: Vec<(String, String, bool)>, required: bool },
+    /// 가로 한 줄 체크 칸 (Radio와 같은 모양, 저마다 따로 켜고 끈다) — 옵션 창 맨 위 '아이템 레벨 · 희귀도: 마법'
+    CheckRow(Vec<(String, String, bool)>),
     /// 격자 선택지 (하나만, 끌 수 없음) — 줄마다 cols개, 칸을 맞춘다. 설정 창의 리그 (일반 한 줄·하드코어 한 줄)
     RadioGrid { rows: Vec<Vec<(String, String)>>, current: String },
     Divider,
@@ -922,7 +927,12 @@ impl Overlay {
                     max_r = max_r.max(r.right + p(12.0) + cw);
                     band_end(&mut items, &mut y, st, &mut band_i, Some((r, key)));
                 }
-                Line::Radio { entries, required } => {
+                Line::Radio { .. } | Line::CheckRow(_) => {
+                    let (entries, group) = match line {
+                        Line::Radio { entries, required } => (entries, Some(*required)),
+                        Line::CheckRow(entries) => (entries, None),
+                        _ => unreachable!(),
+                    };
                     let mut x = pad_x + 1;
                     let mut row_h = 0;
                     let st = band_start(bands, &items, &mut y);
@@ -946,7 +956,9 @@ impl Overlay {
                         keys.push(key.clone());
                         entry_rects.push((r, key.clone()));
                     }
-                    groups.push(Group { keys, required: *required });
+                    if let Some(required) = group {
+                        groups.push(Group { keys, required });
+                    }
                     y += row_h;
                     band_end(&mut items, &mut y, st, &mut band_i, None);
                     if let Some((at, top)) = st {
@@ -1766,7 +1778,18 @@ impl Overlay {
         if !scope.is_empty() {
             c.push(Line::Radio { entries: scope.to_vec(), required: false });
         }
+        // 짧은 칸('아이템 레벨'·'희귀도: 마법')은 둘 다 있으면 한 줄에 나란히
+        let row: Vec<(String, String, bool)> = options.iter().filter(|o| ROW_KEYS.contains(&o.0.as_str())).cloned().collect();
+        let mut row_done = row.len() < 2;
         for (k, t, on) in options {
+            if !row_done && ROW_KEYS.contains(&k.as_str()) {
+                c.push(Line::CheckRow(row.clone()));
+                row_done = true;
+                continue;
+            }
+            if row.len() >= 2 && ROW_KEYS.contains(&k.as_str()) {
+                continue;
+            }
             c.push(Line::Check { key: k.clone(), text: t.clone(), on: *on, color: FG });
         }
         if !radio.is_empty() {

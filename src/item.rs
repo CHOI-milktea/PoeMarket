@@ -106,6 +106,9 @@ pub struct ParsedItem {
     pub other_props: Vec<(String, f64, &'static str)>,
     pub quality: u32,
     pub corrupted: bool,
+    /// 머리말로 센 접두어·접미어 수 (분열 포함). 머리말 없는 복사면 0 — has_headers로 가린다
+    pub prefixes: usize,
+    pub suffixes: usize,
     /// 두 번 타락 (corrupted도 참)
     pub twice_corrupted: bool,
     /// 복사된 원문 그대로
@@ -326,6 +329,8 @@ pub fn parse_with(text: &str, game: Game, l: &Labels) -> Result<ParsedItem, Unsu
         mod_groups: Vec::new(),
         implicit_mods: Vec::new(),
         fractured_mods: Vec::new(),
+        prefixes: 0,
+        suffixes: 0,
         enchant_mods: Vec::new(),
         tagged_mods: Vec::new(),
         loose_lines: Vec::new(),
@@ -533,6 +538,11 @@ pub fn parse_with(text: &str, game: Game, l: &Labels) -> Result<ParsedItem, Unsu
             if s.starts_with('{') {
                 flush(kind, mark, &mut group, &mut item);
                 let core = header_core(s);
+                if l.prefix.iter().any(|w| core.contains(w.as_str())) {
+                    item.prefixes += 1;
+                } else if l.suffix.iter().any(|w| core.contains(w.as_str())) {
+                    item.suffixes += 1;
+                }
                 mark = l.mutated_mod.iter().chain(&l.vestigial_mod).any(|m| core.starts_with(m.as_str()));
                 // 고급 설명 복사에서 '{ }' 머리말은 언제나 옵션 하나의 머리말이다 — 머리말이 있다는 것
                 // 자체가 옵션이라는 표시. 그 안의 말은 종류만 가른다: 고정·분열이 아니면 모두 일반 옵션.

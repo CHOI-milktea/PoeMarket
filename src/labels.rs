@@ -52,6 +52,9 @@ pub struct Labels {
     pub implicit_tag: Vec<String>,
     /// '{ 분열된 … }' 머리말의 낱말
     pub fractured: Vec<String>,
+    /// '{ 접두어 속성 부여 … }' / '{ 접미어 속성 부여 … }' 머리말의 낱말 (접두어·접미어 수를 센다 — 빈 자리 검색)
+    pub prefix: Vec<String>,
+    pub suffix: Vec<String>,
     /// 무기 수치 줄 이름
     pub phys: Vec<String>,
     pub ele: Vec<String>,
@@ -99,6 +102,8 @@ impl Default for Labels {
             implicit: v(&["고정 속성", "Implicit"]),
             implicit_tag: v(&["{ 고정 속성 부여"]),
             fractured: v(&["분열", "Fractured"]),
+            prefix: v(&["접두어", "Prefix"]),
+            suffix: v(&["접미어", "Suffix"]),
             phys: v(&["물리 피해"]),
             ele: v(&["원소 피해"]),
             ele_each: v(&["화염 피해", "냉기 피해", "번개 피해"]),

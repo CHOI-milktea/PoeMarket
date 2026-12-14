@@ -869,6 +869,10 @@ pub fn available_options(item: &ParsedItem) -> Vec<Opt> {
         let what = if item.merc_build.is_empty() { "아이템 레벨" } else { "용병 레벨" };
         opts.push(("ilvl".into(), format!("{what} {l}+"), false));
     }
+    // 마법 아이템은 희귀 매물과 값이 따로 논다 → 기본으로 마법만 (2026-12-15 사용자 요청). 옵션 창은 아이템 레벨 옆에
+    if item.rarity == "마법" {
+        opts.push(("rarity_magic".into(), "희귀도: 마법".into(), true));
+    }
     if item.max_links >= 5 {
         opts.push(("links".into(), format!("연결된 홈 {}+", item.max_links), false)); // 4링크 이하는 가격과 무관
     }
@@ -1338,6 +1342,17 @@ pub fn mod_options_with(defs: &Defs, item: &ParsedItem, sd: Option<&StatDesc>) -
     // 시세를 끌어내린다. 타락한 아이템의 「타락」 표식과 짝이라 같은 '아이템 표식' 칸 맨 밑에 둔다
     if !item.corrupted && matches!(item.rarity.as_str(), "일반" | "마법" | "희귀" | "고유" | "젬") {
         out.push(("not_corrupted".into(), "타락 제외".into(), true, "flag"));
+    }
+    // 마법 아이템: 빈 접두어·접미어 자리도 값이라 비어 있는 쪽은 '빈 자리 1개'로 찾는 칸
+    // (머리말로 셀 수 있는 복사일 때만, 2026-12-15 사용자 요청). '희귀도: 마법' 칸은 위쪽 옵션(available_options)
+    if item.rarity == "마법" {
+        if item.has_headers {
+            for (key, n, text) in [("empty_prefix", item.prefixes, "빈 접두어 1개"), ("empty_suffix", item.suffixes, "빈 접미어 1개")] {
+                if n == 0 {
+                    out.push((key.into(), text.into(), false, "flag"));
+                }
+            }
+        }
     }
     for (i, (_, line)) in item.merc_mods.iter().enumerate() {
         let (label, kind) = if is_merc_support(line) { (format!("└ {line}"), "merc_support") } else { (line.clone(), "merc_skill") };
@@ -1860,7 +1875,10 @@ pub fn build_query_with(
             info.criteria.push(format!("{text}: {}", if item.vestigial { "예" } else { "아니요" }));
         }
     }
-    if matches!(item.rarity.as_str(), "희귀" | "마법" | "일반") {
+    if item.rarity == "마법" && sel("rarity_magic") {
+        set_filter(&mut filters, "type_filters", "rarity", json!({"option": "magic"}));
+        info.criteria.push("희귀도: 마법".into());
+    } else if matches!(item.rarity.as_str(), "희귀" | "마법" | "일반") {
         // 베이스나 카테고리로 찾으면 같은 베이스의 고유가 섞인다 (6연결 고급 로브 → 타불라 라사)
         set_filter(&mut filters, "type_filters", "rarity", json!({"option": "nonunique"}));
         info.criteria.push("고유 제외".into());
@@ -2140,6 +2158,22 @@ pub fn build_query_with(
             None => {}
         }
         stats.extend(weights);
+    }
+
+    // 빈 접두어·접미어 자리 (마법 아이템 옵션 칸): 거래소 유사 옵션 '# 빈 접두어 속성 부여' 1 이상 — 일반 묶음에 함께
+    let empty: Vec<Value> = [("empty_prefix", "pseudo.pseudo_number_of_empty_prefix_mods", "빈 접두어 1개"), ("empty_suffix", "pseudo.pseudo_number_of_empty_suffix_mods", "빈 접미어 1개")]
+        .into_iter()
+        .filter(|(key, ..)| sel(key))
+        .map(|(_, id, text)| {
+            info.criteria.push(format!("유사 옵션: {text}"));
+            json!({"id": id, "value": {"min": 1}})
+        })
+        .collect();
+    if !empty.is_empty() {
+        match stats.iter_mut().find(|g| g["type"] == "and") {
+            Some(g) => g["filters"].as_array_mut().unwrap().extend(empty),
+            None => stats.push(json!({"type": "and", "filters": empty})),
+        }
     }
 
     // 용병 스킬·보조 (값 없이 있기만 하면). 스킬 구획 하나 = 거래소 '용병 그룹'({"type":"mercenary"})
