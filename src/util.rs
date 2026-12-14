@@ -112,6 +112,77 @@ pub fn memory_mb() -> (f64, f64) {
     }
 }
 
+/// 전용 작업 집합 MB — 작업 관리자 '프로세스' 탭의 '메모리' 칸이 이 값이다 (이 앱만 RAM에 올려 둔 양).
+/// 작업 집합(memory_mb의 앞 값)은 다른 프로그램과 같이 쓰는 DLL 페이지까지 세어 훨씬 크게 나온다.
+/// 윈도 10 1809 이전이면 None
+pub fn private_ws_mb() -> Option<f64> {
+    use windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX2;
+    unsafe {
+        let mut pmc: PROCESS_MEMORY_COUNTERS_EX2 = std::mem::zeroed();
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc as *mut _ as *mut PROCESS_MEMORY_COUNTERS, pmc.cb) == 0 {
+            return None;
+        }
+        Some(pmc.PrivateWorkingSetSize as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// 비어 있는 힙 메모리를 운영체제에 돌려준다 — 게임을 꺼 시세 데이터를 내린 뒤.
+/// HeapCompact만으로는 시세를 받던 스레드들이 남긴 빈 칸(수~수십 MB)이 커밋으로 남는다:
+/// 힙에서 실제로 쓰는 것은 0.3 MB인데 커밋 6–17 MB (2026-12-15 재 봄). HeapOptimizeResources(윈도 8.1+)는
+/// 모든 힙의 빈 메모리를 최대한 돌려준다. 못 하는 윈도면 HeapCompact만
+pub fn give_back_heap() {
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact, HeapOptimizeResources, HeapSetInformation};
+    #[repr(C)]
+    struct OptimizeInfo {
+        version: u32,
+        flags: u32,
+    }
+    let info = OptimizeInfo { version: 1, flags: 0 };
+    unsafe {
+        HeapCompact(GetProcessHeap(), 0);
+        HeapSetInformation(std::ptr::null_mut(), HeapOptimizeResources, &info as *const _ as *const _, std::mem::size_of::<OptimizeInfo>());
+    }
+}
+
+/// 프로세스의 모든 힙에서 실제로 쓰는 양 (MB): (전체, 기본 힙). 남은 커밋이 살아 있는 데이터인지 빈 공간인지 가르려고
+/// 쉬는 상태로 바뀔 때 로그에 적는다 — 그때는 힙이 작아 훑는 데 몇 ms
+pub fn heap_in_use_mb() -> (f64, f64) {
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, GetProcessHeaps, HeapLock, HeapUnlock, HeapWalk, PROCESS_HEAP_ENTRY};
+    let (mut all, mut main_busy) = (0usize, 0usize);
+    unsafe {
+        let mut hs = vec![std::ptr::null_mut(); 64];
+        let n = (GetProcessHeaps(hs.len() as u32, hs.as_mut_ptr()) as usize).min(hs.len());
+        let main = GetProcessHeap();
+        for &h in &hs[..n] {
+            if HeapLock(h) == 0 {
+                continue;
+            }
+            let mut busy = 0usize;
+            let mut e: PROCESS_HEAP_ENTRY = std::mem::zeroed();
+            while HeapWalk(h, &mut e) != 0 {
+                if e.wFlags & 0x0004 != 0 {
+                    busy += e.cbData as usize; // PROCESS_HEAP_ENTRY_BUSY
+                }
+            }
+            HeapUnlock(h);
+            all += busy;
+            if h == main {
+                main_busy = busy;
+            }
+        }
+    }
+    (all as f64 / 1048576.0, main_busy as f64 / 1048576.0)
+}
+
+/// 작업 집합(지금 RAM에 올라와 있는 쪽)을 비운다 — 게임을 꺼 쉬는 상태가 될 때 한 번.
+/// 작업 관리자 '메모리'(전용 작업 집합)가 이 안에 든다. 비운 쪽은 다시 쓰일 때 디스크에서 다시 올라온다 (게임을 다시 켤 때 수 ms)
+pub fn trim_working_set() {
+    unsafe {
+        windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// 있던 파일은 새것으로 바뀌고, 그 자리가 다른 파일로 이어진 링크여도 링크 너머는 건드리지 않는다

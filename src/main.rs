@@ -619,8 +619,10 @@ fn status_line() -> String {
 fn show_status() {
     let (ws, commit) = memory_mb();
     let mins = with(|s| s.started.elapsed().as_secs() / 60).unwrap_or(0);
+    // 작업 관리자 '메모리' 칸 = 전용 작업 집합. 작업 집합 전체는 다른 프로그램과 같이 쓰는 DLL까지 세어 크다
+    let own = crate::util::private_ws_mb().map(|m| format!("메모리(작업 관리자와 같은 값): {m:.1} MB\n")).unwrap_or_default();
     let text = format!(
-        "{}\n\n작업 집합(작업 관리자 '메모리'): {ws:.1} MB\n커밋(실제로 확보한 양): {commit:.1} MB\n가동 시간: {mins}분",
+        "{}\n\n{own}작업 집합(공용 DLL 포함): {ws:.1} MB\n커밋(확보해 둔 양): {commit:.1} MB\n가동 시간: {mins}분",
         status_line()
     );
     message_box(&text, MB_ICONINFORMATION);

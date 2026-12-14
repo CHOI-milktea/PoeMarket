@@ -226,9 +226,20 @@ impl Engine {
                     if let Some(old) = warm.take() {
                         self.prices.lock().unwrap().clear(); // 다 내려놓는다 — 다시 켜면 디스크에서 되살린다
                         self.defs.lock().unwrap().clear();
-                        release_game(old.game);
+                        // 작업 상태(집계 시간대·poe.ninja·이름 대응표)를 먼저 풀어야 힙 정리 때 같이 돌려준다
+                        let game = old.game;
+                        let t = std::time::Instant::now();
+                        drop(old);
+                        release_game(game);
+                        // 쉬는 상태: RAM에 올라와 있던 쪽도 비운다 (작업 관리자 '메모리', 2026-12-15 사용자 요청)
+                        crate::util::trim_working_set();
+                        let ms = t.elapsed().as_secs_f64() * 1000.0;
                         let (_, commit) = crate::util::memory_mb();
-                        crate::log!("시세 데이터를 메모리에서 내렸습니다 (커밋 {commit:.1} MB)");
+                        let (heap, heap_main) = crate::util::heap_in_use_mb();
+                        let own = crate::util::private_ws_mb().unwrap_or(0.0);
+                        crate::log!(
+                            "시세 데이터를 메모리에서 내렸습니다 (커밋 {commit:.1} MB — 그중 힙에서 쓰는 것 {heap:.1} MB (기본 힙 {heap_main:.1}), 메모리(작업 관리자) {own:.1} MB, 정리 {ms:.0} ms)"
+                        );
                     }
                 }
                 Some(g) => {
@@ -236,7 +247,9 @@ impl Engine {
                         // 게임을 바꿨다 → 안 쓰는 쪽은 내린다
                         self.prices.lock().unwrap().clear();
                         self.defs.lock().unwrap().clear();
-                        release_game(old.game);
+                        let game = old.game;
+                        drop(old);
+                        release_game(game);
                     }
                     if warm.is_none() {
                         if let Some(league) = self.league(g) {
@@ -551,10 +564,7 @@ fn release_game(game: Game) {
     crate::statdesc::remove(game);
     crate::icons::release(game);
     // 비운 힙 블록을 운영체제에 돌려준다 (안 하면 커밋이 그대로 남아 보인다)
-    unsafe {
-        use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
-        HeapCompact(GetProcessHeap(), 0);
-    }
+    crate::util::give_back_heap();
 }
 
 /// 천 단위 쉼표 (정수 부분)
@@ -1312,4 +1322,171 @@ mod answer_from_text_test {
             }
         }
     }
+}
+
+/// 게임을 끄면 메모리를 돌려주고, 다시 켜면 똑같이 동작하는가 (실제 앱처럼 작업 스레드로 켰다 끈다).
+/// - 끌 때마다: 커밋 메모리가 IDLE_MAX_MB 아래 (처음 켰을 때 3.5 MB · 고치기 전 6–45 MB, 2026-12-15)
+/// - 켤 때마다: 화폐 시세 답과 장비 검색 조건이 처음과 같다
+/// `CACHE_DIR=… [ONLINE=1] [GAME_DIR=…] [NOW=…] cargo test --profile fast idle_memory -- --ignored --nocapture`
+/// (ONLINE이면 화폐 교환소 집계·poe.ninja만 받는다 — 거래소 검색은 하지 않는다. CACHE_DIR은 사본을 쓸 것)
+#[cfg(test)]
+mod idle_memory_test {
+    use super::*;
+
+    const IDLE_MAX_MB: f64 = 10.0;
+
+    /// (커밋 MB, 힙에서 실제로 쓰는 MB)
+    fn usage() -> (f64, f64) {
+        (crate::util::memory_mb().1, crate::util::heap_in_use_mb().0)
+    }
+
+    #[test]
+    #[ignore]
+    fn idle_memory() {
+        let Ok(dir) = std::env::var("CACHE_DIR") else { return };
+        if let Some(t) = std::env::var("NOW").ok().and_then(|v| v.parse::<f64>().ok()) {
+            crate::net::NOW_SHIFT.store((t - now()) as i64, std::sync::atomic::Ordering::Relaxed);
+        }
+        let game = Game::Poe2;
+        let cfg = Config::load();
+        // SEARCH면 거래소 검색도 한다 — 통신 대신 재생 응답 (매물 10개)
+        let search = std::env::var("SEARCH").is_ok();
+        let eng = if search {
+            let replay: crate::net::Replay = std::sync::Arc::new(|method: &str, url: &str, _body: Option<&serde_json::Value>| {
+                let json = |v: serde_json::Value| Some((200u16, v.to_string().into_bytes()));
+                if method == "POST" && url.contains("/search/") {
+                    let ids: Vec<String> = (0..10).map(|i| format!("m{i}")).collect();
+                    return json(serde_json::json!({"id": "memtest", "result": ids, "total": 10}));
+                }
+                if method == "GET" && url.contains("/fetch/") {
+                    let n = url.split("/fetch/").nth(1)?.split('?').next()?.split(',').count();
+                    let row = serde_json::json!({
+                        "listing": {"price": {"amount": 3.0, "currency": "exalted"}, "indexed": "2026-12-14T00:00:00Z"},
+                        "item": {"typeLine": "자수정 반지", "name": "재앙 고리", "rarity": "Rare", "frameType": 2, "ilvl": 80,
+                                 "explicitMods": ["생명력 최대치 +60", "화염 저항 +35%"], "implicitMods": ["카오스 저항 +9%"]},
+                    });
+                    return json(serde_json::json!({"result": vec![row; n]}));
+                }
+                None
+            });
+            Engine::with_http(&cfg, std::path::PathBuf::from(&dir), Some(crate::net::Http::replay(replay)))
+        } else {
+            Engine::new(&cfg, std::path::PathBuf::from(&dir), std::env::var("ONLINE").is_ok())
+        };
+        eng.leagues.lock().unwrap().insert(game, "Conquerors of Wraeclast".into());
+        if let Ok(gd) = std::env::var("GAME_DIR") {
+            eng.set_game_dir(game, std::path::PathBuf::from(gd));
+        }
+        let currency = |name: &str| {
+            crate::item::parse(&format!("아이템 종류: 중첩 가능 화폐\n아이템 희귀도: 화폐\n{name}\n--------\n중첩 개수: 1/20"), game).unwrap()
+        };
+        let coins = [currency("카오스 오브"), currency("신성한 오브"), currency("기회의 오브")];
+        let ring = crate::item::parse(
+            "아이템 종류: 반지\n아이템 희귀도: 희귀\n재앙 고리\n자수정 반지\n--------\n아이템 레벨: 80\n--------\n{ 접두어 속성 부여 \"번쩍이는\" (등급: 3) }\n생명력 최대치 +60(55-69)\n{ 접미어 속성 부여 \"- 불꽃\" (등급: 4) }\n화염 저항 +35(31-35)%",
+            game,
+        )
+        .unwrap();
+        // 켠 상태에서 본 것: 화폐 시세 답 (글로) + 장비 검색 조건
+        let snapshot = || -> Vec<String> {
+            let mut out: Vec<String> = coins.iter().map(|c| format!("{:?}", eng.answer(c))).collect();
+            let (defs, _, _) = eng.search_defs(game).expect("검색 정의");
+            let sel = crate::search::default_selection(&defs, &ring).into_iter().chain(["mod:0".into(), "mod:1".into()]).collect();
+            let (q, info) = crate::search::build_query(&defs, &ring, &sel, "securable", crate::search::Variant::Auto);
+            out.push(format!("{q} {:?}", info.criteria));
+            out
+        };
+        let (c0, _) = usage();
+        println!("시작: 커밋 {c0:.1} MB");
+        eng.start();
+        let mut first: Option<Vec<String>> = None;
+        for round in 0..3 {
+            eng.set_game(Some(game));
+            let t = std::time::Instant::now();
+            while eng.prices(game).is_none_or(|p| !p.complete) {
+                assert!(t.elapsed().as_secs() < 120, "시세 준비가 2분 넘게 걸림");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let ready = t.elapsed().as_secs_f64();
+            let (c, b) = usage();
+            let snap = snapshot();
+            for line in &snap {
+                assert!(!line.starts_with("Notice") && !line.starts_with("Preparing"), "시세 답이 없음: {line}");
+            }
+            match &first {
+                None => first = Some(snap),
+                Some(f) => {
+                    for (a, b) in f.iter().zip(&snap) {
+                        assert_eq!(a, b, "다시 켠 뒤 답이 달라짐 ({round}번째)");
+                    }
+                }
+            }
+            if search {
+                let (defs, _, _) = eng.search_defs(game).expect("검색 정의");
+                let sel: BTreeSet<String> = crate::search::default_selection(&defs, &ring).into_iter().chain(["mod:0".into(), "mod:1".into()]).collect();
+                let r = eng.trade_search(&ring, &sel).expect("검색");
+                assert_eq!(r.listings.len(), 10);
+                let (c, b) = usage();
+                println!("{round}: 검색 — 매물 {}개, 커밋 {c:.1} MB (힙 사용 {b:.1} MB)", r.listings.len());
+            }
+            println!("{round}: 켬 — 준비 {ready:.1}초, 커밋 {c:.1} MB (힙 사용 {b:.1} MB), 답 {}개 처음과 같음", first.as_ref().unwrap().len());
+            eng.set_game(None);
+            let t = std::time::Instant::now();
+            while eng.prices(game).is_some() || eng.defs.lock().unwrap().contains_key(&game) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::thread::sleep(Duration::from_millis(300)); // 작업 스레드가 정리를 마칠 때까지
+            let (c, b) = usage();
+            let ws = crate::util::memory_mb().0;
+            let own = crate::util::private_ws_mb().expect("전용 작업 집합");
+            println!(
+                "{round}: 끔 — 커밋 {c:.1} MB (힙 사용 {b:.1} MB), 메모리(작업 관리자) {own:.1} MB · 작업 집합 {ws:.1} MB, 내리기까지 {:.0} ms",
+                t.elapsed().as_secs_f64() * 1000.0
+            );
+            assert!(c < IDLE_MAX_MB, "끈 뒤 커밋 {c:.1} MB ≥ {IDLE_MAX_MB} MB");
+        }
+        // 반환 함수 자체에 드는 시간 (쉬는 중에 한 번 더)
+        let t = std::time::Instant::now();
+        crate::util::give_back_heap();
+        println!("메모리 반환 한 번: {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    /// 시세를 받는 도중에 게임을 끄면: 받던 것이 끝난 뒤 내려놓는가, 얼마나 걸리는가
+    /// `QUIT_CACHE_DIR=빈 폴더 cargo test --profile fast quit_while_refreshing -- --ignored --nocapture` (온라인 — 집계·poe.ninja만)
+    #[test]
+    #[ignore]
+    fn quit_while_refreshing() {
+        let Ok(dir) = std::env::var("QUIT_CACHE_DIR") else { return };
+        crate::util::log_init(); // 작업 스레드가 무엇을 했는지: 시험 실행 파일 옆 poemarket.log
+        let game = Game::Poe2;
+        let eng = Engine::new(&Config::load(), std::path::PathBuf::from(&dir), true);
+        eng.leagues.lock().unwrap().insert(game, "Conquerors of Wraeclast".into());
+        eng.start();
+        let t0 = std::time::Instant::now();
+        eng.set_game(Some(game));
+        std::thread::sleep(Duration::from_millis(500));
+        let (c, b) = usage();
+        println!("0.5초: 받는 중 — 커밋 {c:.1} MB (힙 사용 {b:.1} MB), 시세 {}", eng.prices(game).is_some());
+        eng.set_game(None);
+        // 끈 뒤 흐름: 시세·정의를 들고 있는지와 커밋을 2초마다 (작업 스레드는 받던 것을 끝낸 뒤 내려놓는다)
+        let t = std::time::Instant::now();
+        let mut held_until = 0.0;
+        let secs: u64 = std::env::var("QUIT_WATCH_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+        while t.elapsed().as_secs() < secs {
+            let holds = eng.prices(game).is_some() || eng.defs.lock().unwrap().contains_key(&game);
+            if holds {
+                held_until = t.elapsed().as_secs_f64();
+            }
+            let (c, b) = usage();
+            println!("끈 뒤 {:4.1}초: 시세·정의 {} — 커밋 {c:5.1} MB (힙 사용 {b:5.1} MB)", t.elapsed().as_secs_f64(), if holds { "들고 있음" } else { "없음" });
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        let (c, b) = usage();
+        println!(
+            "마지막 (켠 지 {:.0}초): 커밋 {c:.1} MB (힙 사용 {b:.1} MB), 끈 뒤 시세·정의를 마지막으로 들고 있던 때 {held_until:.1}초 — 로그 {}",
+            t0.elapsed().as_secs_f64(),
+            crate::util::log_path().display()
+        );
+        assert!(c < IDLE_MAX_MB);
+    }
+
 }
