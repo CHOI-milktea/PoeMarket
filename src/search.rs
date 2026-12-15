@@ -844,6 +844,15 @@ pub fn base_of(defs: &Defs, item: &ParsedItem) -> String {
 /// (키, 표시 이름, 기본 선택)
 pub type Opt = (String, String, bool);
 
+/// 「희귀도: …」 칸을 두는 희귀도: (거래소 희귀도 선택지 id, 표시 이름). 희귀는 '고유 제외'로 충분해 두지 않는다
+fn rarity_option(item: &ParsedItem) -> Option<(&'static str, &'static str)> {
+    match item.rarity.as_str() {
+        "마법" => Some(("magic", "마법")),
+        "일반" => Some(("normal", "일반")),
+        _ => None,
+    }
+}
+
 pub fn available_options(item: &ParsedItem) -> Vec<Opt> {
     let mut opts = Vec::new();
     if item.rarity == "고유" {
@@ -869,9 +878,9 @@ pub fn available_options(item: &ParsedItem) -> Vec<Opt> {
         let what = if item.merc_build.is_empty() { "아이템 레벨" } else { "용병 레벨" };
         opts.push(("ilvl".into(), format!("{what} {l}+"), false));
     }
-    // 마법 아이템은 희귀 매물과 값이 따로 논다 → 기본으로 마법만 (2026-12-15 사용자 요청). 옵션 창은 아이템 레벨 옆에
-    if item.rarity == "마법" {
-        opts.push(("rarity_magic".into(), "희귀도: 마법".into(), true));
+    // 마법·일반 아이템은 희귀 매물과 값이 따로 논다 → 기본으로 같은 희귀도만 (2026-12-15 사용자 요청). 옵션 창은 아이템 레벨 옆에
+    if let Some((_, text)) = rarity_option(item) {
+        opts.push(("rarity".into(), format!("희귀도: {text}"), true));
     }
     if item.max_links >= 5 {
         opts.push(("links".into(), format!("연결된 홈 {}+", item.max_links), false)); // 4링크 이하는 가격과 무관
@@ -1875,9 +1884,9 @@ pub fn build_query_with(
             info.criteria.push(format!("{text}: {}", if item.vestigial { "예" } else { "아니요" }));
         }
     }
-    if item.rarity == "마법" && sel("rarity_magic") {
-        set_filter(&mut filters, "type_filters", "rarity", json!({"option": "magic"}));
-        info.criteria.push("희귀도: 마법".into());
+    if let (true, Some((id, text))) = (sel("rarity"), rarity_option(item)) {
+        set_filter(&mut filters, "type_filters", "rarity", json!({"option": id}));
+        info.criteria.push(format!("희귀도: {text}"));
     } else if matches!(item.rarity.as_str(), "희귀" | "마법" | "일반") {
         // 베이스나 카테고리로 찾으면 같은 베이스의 고유가 섞인다 (6연결 고급 로브 → 타불라 라사)
         set_filter(&mut filters, "type_filters", "rarity", json!({"option": "nonunique"}));

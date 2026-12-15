@@ -256,7 +256,7 @@ struct Group {
 
 /// 화면 하나를 만드는 순서 — 글자 크기를 바꾸면 같은 내용을 다시 그리는 데 쓴다.
 /// 옵션 창 맨 위에서 한 줄에 나란히 놓는 짧은 체크 칸
-const ROW_KEYS: [&str; 2] = ["ilvl", "rarity_magic"];
+const ROW_KEYS: [&str; 2] = ["ilvl", "rarity"];
 
 #[derive(Clone)]
 pub enum Line {
@@ -287,7 +287,7 @@ pub enum Line {
     },
     /// 가로 한 줄 선택지 (하나만). required면 끌 수 없다
     Radio { entries: Vec<(String, String, bool)>, required: bool },
-    /// 가로 한 줄 체크 칸 (Radio와 같은 모양, 저마다 따로 켜고 끈다) — 옵션 창 맨 위 '아이템 레벨 · 희귀도: 마법'
+    /// 가로 한 줄 체크 칸 (Radio와 같은 모양, 저마다 따로 켜고 끈다) — 옵션 창 맨 위 '아이템 레벨 · 희귀도: 마법/일반'
     CheckRow(Vec<(String, String, bool)>),
     /// 격자 선택지 (하나만, 끌 수 없음) — 줄마다 cols개, 칸을 맞춘다. 설정 창의 리그 (일반 한 줄·하드코어 한 줄)
     RadioGrid { rows: Vec<Vec<(String, String)>>, current: String },
@@ -1142,12 +1142,16 @@ impl Overlay {
                     items.push(Item { kind: Kind::Text { text: sub.clone(), font: Font::Sm, color: DIM, wrap: false }, rect: rect(tx, y + th, tx + sw, y + th + sh) });
                     let mut left_end = tx + tw.max(sw);
                     if let Some((label, segs)) = right {
-                        // 오른쪽 끝에 맞춘 두 줄 — 띠(배경 없음)로 놓으면 창 너비가 정해진 뒤 오른쪽 끝에 붙는다
-                        let (lw, lh) = self.measure(dc, label, Font::Sm, None);
+                        // 오른쪽 끝에 한 줄 '×40 = 1.69× [그림]' (가격 줄 '1× … = …'과 같은 표기·색 — 개수·값은 금색 굵게), 제목·부제 높이의 가운데.
+                        // 띠(배경 없음)로 놓으면 창 너비가 정해진 뒤 오른쪽 끝에 붙는다
+                        let all: Vec<Seg> = [Seg::Text(label.clone(), Font::Strong, PRICE), Seg::Gap(5.0), Seg::Text("=".into(), Font::Body, FG), Seg::Gap(5.0)]
+                            .into_iter()
+                            .chain(segs.iter().cloned())
+                            .collect();
                         let mut placed = Vec::new();
                         let mut off = 0;
                         let mut vh = 0;
-                        for sg in segs.iter().rev() {
+                        for sg in all.iter().rev() {
                             let (w, h) = match sg {
                                 Seg::Text(t, f, _) => self.measure(dc, t, *f, None),
                                 Seg::Icon(_, f, k) => {
@@ -1160,11 +1164,9 @@ impl Overlay {
                             vh = vh.max(h);
                             placed.push(Placed { seg: sg.clone(), x: off, w, h, from_right: true, prep: prep_of(sg, h) });
                         }
-                        let label_seg = Placed { seg: Seg::Text(label.clone(), Font::Sm, DIM), x: lw, w: lw, h: lh, from_right: true, prep: None };
-                        items.push(Item { kind: Kind::Band { even: false, box_lr: None, box_h: 0, segs: vec![label_seg], plain: true, box_if: None }, rect: rect(1, y, 1, y + lh) });
-                        let vy = y + lh;
+                        let vy = y + (ipx - vh).max(0) / 2;
                         items.push(Item { kind: Kind::Band { even: false, box_lr: None, box_h: 0, segs: placed, plain: true, box_if: None }, rect: rect(1, vy, 1, vy + vh) });
-                        left_end += p(24.0) + lw.max(off);
+                        left_end += p(24.0) + off;
                     }
                     max_r = max_r.max(left_end);
                     y += ipx;
@@ -1664,18 +1666,23 @@ impl Overlay {
     ) -> Vec<Line> {
         use crate::engine::InfoVal;
         let icon = view.item.as_deref().and_then(|id| crate::icons::get(game, id));
-        // 오른쪽 위: 올려놓은 묶음의 값 ('40개' / '43.2× [그림]')
+        // 오른쪽 위: 올려놓은 묶음의 값 '×40 = 43.2× [그림]'
         let right = view.stack.as_ref().map(|(n, m)| (n.clone(), small_or_big(game, m)));
         let mut c = vec![Line::IconTitle { icon, title: title.into(), color: self.title_color, sub: format!("{league} · {status}"), right }];
         for l in criteria {
             c.push(Line::Wrapped(format!("· {l}"), Font::Sm, CRITERIA));
         }
         let mut bands = Vec::new();
-        for (left, m) in &view.rows {
+        for (i, (left, m)) in view.rows.iter().enumerate() {
             let mut boxed = money_segs(game, &left.amount, &left.cur, &left.name);
             boxed.extend([Seg::Gap(5.0), Seg::Text("=".into(), Font::Body, FG), Seg::Gap(5.0)]);
             boxed.extend(money_segs(game, &m.amount, &m.cur, &m.name));
-            bands.push(Band { boxed, ..Default::default() });
+            // 첫 줄 옆: 카오스 환산 (매물 목록의 '≈ 6.3× [그림]'과 같은 모양)
+            let after = match (&view.row_alt, i) {
+                (Some(a), 0) => small_money(game, &format!("≈ {}", a.amount), &a.cur, DIM),
+                _ => Vec::new(),
+            };
+            bands.push(Band { boxed, after, ..Default::default() });
         }
         for (k, v) in &view.info {
             let val = match v {
@@ -2693,6 +2700,7 @@ mod render_test {
                         rows: vec![(money("1", item, title), money("14.5", unit, unit_name))],
                         info: vec![("체결".into(), InfoVal::TextMoney("2시간 전 · 1,240개".into(), money("17,980", unit, "")))],
                         stack: None,
+                        row_alt: None,
                         nav: None,
                     },
                 ),
@@ -2707,6 +2715,7 @@ mod render_test {
                         ],
                         info: vec![("체결".into(), InfoVal::TextMoney("1시간 전 · 18,300개".into(), money("14,575", unit, "")))],
                         stack: None,
+                        row_alt: None,
                         nav: None,
                     },
                 ),
@@ -2720,6 +2729,7 @@ mod render_test {
                             ("거래 규모".into(), InfoVal::Money(money("79,851", if game == Game::Poe1 { "chaos" } else { "divine" }, ""))),
                         ],
                         stack: None,
+                        row_alt: None,
                         nav: None,
                     },
                 ),
@@ -2766,7 +2776,8 @@ mod render_test {
                     info: vec![
                         ("체결".into(), InfoVal::TextMoney("1시간 전 · 62,513개".into(), money("78,404", "chaos", ""))),
                     ],
-                    stack: Some(("400개".into(), money("2.40", "divine", ""))),
+                    stack: Some(("×400".into(), money("2.40", "divine", ""))),
+                    row_alt: None,
                     nav: Some((0, true)),
                 },
             ),
@@ -2778,7 +2789,8 @@ mod render_test {
                     info: vec![
                         ("체결".into(), InfoVal::TextMoney("1시간 전 · 41,200개".into(), money("4,757", "chaos", ""))),
                     ],
-                    stack: Some(("40개".into(), chaos("4.60"))),
+                    stack: Some(("×40".into(), chaos("4.60"))),
+                    row_alt: None,
                     nav: Some((3, false)),
                 },
             ),
@@ -2788,7 +2800,8 @@ mod render_test {
                     item: Some("chaos".into()),
                     rows: vec![(me("180.35", "chaos", "카오스 오브"), money("1", "divine", "신성한 오브"))],
                     info: vec![("체결".into(), InfoVal::TextMoney("1시간 전 · 72,892개".into(), chaos("13,146,077")))],
-                    stack: Some(("1,523개".into(), money("8.44", "divine", ""))),
+                    stack: Some(("×1,523".into(), money("8.44", "divine", ""))),
+                    row_alt: None,
                     nav: Some((2, true)),
                 },
             ),
@@ -3132,7 +3145,8 @@ mod render_test {
             item: Some("exalted".into()),
             rows: vec![(money("1", "exalted", "엑잘티드 오브"), money("1.08", "chaos", "카오스 오브"))],
             info: vec![("체결".into(), InfoVal::TextMoney("1시간 전 · 66,275개".into(), money("71,577", "chaos", "")))],
-            stack: Some(("40개".into(), money("43.36", "chaos", ""))),
+            stack: Some(("×40".into(), money("43.36", "chaos", ""))),
+            row_alt: None,
             nav: None,
         };
         let listing = |amount: f64, cur: &str, name: &str, pivot: Option<f64>| Listing {

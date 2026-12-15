@@ -60,8 +60,10 @@ pub struct PriceView {
     pub item: Option<String>,
     pub rows: Vec<(Money, Money)>,
     pub info: Vec<(String, InfoVal)>,
-    /// 지금 올려놓은 묶음의 값: ('40개', 값) — 보이는 화폐로 1개 이상일 때만
+    /// 지금 올려놓은 묶음의 값: ('×40', 값) — 보이는 화폐로 1개 이상일 때만
     pub stack: Option<(String, Money)>,
+    /// 가격 줄 옆 '≈ 3.46× [카오스]' (chaos_alt)
+    pub row_alt: Option<Money>,
     /// 인게임 시세의 시간 이동: (거래가 있던 시간대를 최근부터 센 번호 — 0이 가장 최근, 더 이전 거래가 있는가).
     /// poe.ninja 시세는 None
     pub nav: Option<(usize, bool)>,
@@ -399,8 +401,10 @@ impl Engine {
             let info = vec![("체결".to_string(), InfoVal::TextMoney(traded, money))];
             let criteria = if r.via_other { vec!["다른 화폐 경유 환산".to_string()] } else { vec![] };
             let rows = price_rows(p, name, item.as_deref(), r.avg, r.is_pivot);
-            let stack = stack_value(p, item.as_deref(), stack, r.avg, r.is_pivot);
-            let view = PriceView { item, rows, info, stack, nav: Some((back, r.older)) };
+            let chaos = chaos_rate(p, Some(r.ago_hours));
+            let stack = stack_value(p, item.as_deref(), stack, r.avg, r.is_pivot, chaos);
+            let row_alt = chaos_alt(p, item.as_deref(), r.avg, r.is_pivot, chaos);
+            let view = PriceView { item, rows, info, stack, row_alt, nav: Some((back, r.older)) };
             return Some(Answer::Price { title: name.to_string(), status: "인게임 교환소", lines, criteria, view });
         }
         if back > 0 {
@@ -416,8 +420,10 @@ impl Engine {
                 info.push(("거래 규모".to_string(), InfoVal::Money(m)));
             }
             let rows = price_rows(p, name, item.as_deref(), r.price, r.is_pivot);
-            let stack = stack_value(p, item.as_deref(), stack, r.price, r.is_pivot);
-            let view = PriceView { item, rows, info, stack, nav: None };
+            let chaos = chaos_rate(p, None);
+            let stack = stack_value(p, item.as_deref(), stack, r.price, r.is_pivot, chaos);
+            let row_alt = chaos_alt(p, item.as_deref(), r.price, r.is_pivot, chaos);
+            let view = PriceView { item, rows, info, stack, row_alt, nav: None };
             return Some(Answer::Price { title: name.to_string(), status: "교환 시세(집계)", lines, criteria: vec![], view });
         }
         None
@@ -631,6 +637,32 @@ fn price_rows(p: &Prices, name: &str, item: Option<&str>, price: f64, is_pivot: 
     }
 }
 
+/// POE2 카오스 1개 = 엑잘 몇 개 — '카오스 오브'를 조회하면 보이는 그 시세.
+/// 인게임 시세면 같은 시간대(ago_hours), 아니면 가장 최근. POE1은 None (카오스가 기준 화폐)
+fn chaos_rate(p: &Prices, ago_hours: Option<i64>) -> Option<f64> {
+    if p.game != Game::Poe2 {
+        return None;
+    }
+    let chaos_name = full_name(p, "chaos", "카오스 오브");
+    let at = |back: usize| p.ingame_rate_at(&chaos_name, back).filter(|r| !r.is_pivot && !r.via_other && r.avg > 0.0);
+    let same_hour = ago_hours.and_then(|h| {
+        (0..DIGEST_HOURS as usize).map_while(&at).find(|r| r.ago_hours >= h).filter(|r| r.ago_hours == h)
+    });
+    same_hour.or_else(|| at(0)).map(|r| r.avg).or_else(|| p.pivot_price("chaos")).filter(|r| *r > 0.0)
+}
+
+/// POE2 가격 줄 옆 카오스 환산: '1× 기회의 오브 = 22.64× [엑잘]  ≈ 3.46× [카오스]' (2026-12-16 사용자 요청).
+/// 엑잘·카오스 자체, 신성으로 매긴 줄(엑잘 자체)은 없다
+fn chaos_alt(p: &Prices, item: Option<&str>, price: f64, is_pivot: bool, chaos: Option<f64>) -> Option<Money> {
+    if p.game != Game::Poe2 || is_pivot || matches!(item, Some("chaos" | "exalted")) || price <= 0.0 {
+        return None;
+    }
+    let chaos = chaos?;
+    // price_rows와 같은 줄: 1 엑잘보다 싸면 오른쪽이 '1× 엑잘'
+    let right_ex = if price < 1.0 { 1.0 } else { price };
+    Some(Money { amount: fmt(right_ex / chaos), cur: "chaos".into(), name: String::new() })
+}
+
 /// 신성 1개 = 기준 화폐 몇 개 (인게임 환율 → 없으면 poe.ninja)
 fn divine_rate(p: &Prices) -> Option<f64> {
     p.pivot_price("divine")
@@ -638,21 +670,23 @@ fn divine_rate(p: &Prices) -> Option<f64> {
         .filter(|r| *r > 0.0)
 }
 
-/// 올려놓은 묶음의 값: '40개' → 43.2× 카오스. 신성 1개 이상이면 신성으로 (7,214 카오스 → 40 신성).
+/// 올려놓은 묶음의 값: '×40' → 43.2× 카오스. 신성 1개 이상이면 신성으로 (7,214 카오스 → 40 신성).
+/// POE2는 엑잘 → 카오스 1개 이상이면 카오스 → 신성 1개 이상이면 신성 (chaos = 카오스 1개의 엑잘 값, 2026-12-16 사용자 요청).
 /// 기준 화폐 자체는 늘 신성으로, 신성 자체는 기준 화폐로 (신성을 신성으로 세면 개수와 같아 쓸모없다).
 /// 보이는 화폐로 1개가 안 되면 안 보인다 (연금 5개 0.58 카오스, 카오스 1개 0.0055 신성)
-fn stack_value(p: &Prices, item: Option<&str>, stack: Option<u32>, price: f64, is_pivot: bool) -> Option<(String, Money)> {
+fn stack_value(p: &Prices, item: Option<&str>, stack: Option<u32>, price: f64, is_pivot: bool, chaos: Option<f64>) -> Option<(String, Money)> {
     let n = stack.filter(|n| *n > 0)? as f64;
     let (tid, _, per) = target(p, price, is_pivot);
     let total = per * n;
-    let (amount, cur) = match divine_rate(p) {
-        Some(d) if !is_pivot && item != Some("divine") && total >= d => (total / d, "divine"),
+    let (amount, cur) = match (divine_rate(p), chaos) {
+        (Some(d), _) if !is_pivot && item != Some("divine") && total >= d => (total / d, "divine"),
+        (_, Some(c)) if !is_pivot && item != Some("chaos") && total >= c => (total / c, "chaos"),
         _ => (total, tid),
     };
     if amount < 1.0 {
         return None;
     }
-    Some((format!("{}개", group(n)), Money { amount: fmt(amount), cur: cur.to_string(), name: String::new() }))
+    Some((format!("×{}", group(n)), Money { amount: fmt(amount), cur: cur.to_string(), name: String::new() }))
 }
 
 /// 1개당 가격. 1 기준화폐보다 싸면 '몇 개 = 1 카오스'도 (줄을 바꿔서)
