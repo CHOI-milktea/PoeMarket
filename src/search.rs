@@ -1636,11 +1636,45 @@ fn pair_numbers(stripped: &str) -> Option<(f64, f64)> {
 /// current: None = 위 규칙대로, Some(true) = 현재값, Some(false) = 계층 최소값 (옵션 창에서 수를 눌러 고른 것).
 /// 고유 아이템은 늘 Some(true) — 고유는 계층이 하나뿐이라 범위 최소값으로 걸면
 /// 같은 고유가 전부 걸려 아무 의미가 없다 (사용자 요청, 2026-11-29).
+#[cfg(test)]
 fn mod_filter(text: &str, sid: &str, negated: bool, current: Option<bool>) -> Value {
+    mod_filter_as(text, sid, negated, current, sid.contains('|'))
+}
+
+/// 'id|번호'가 선택지형인가 — 사전 문구에 값(#)이 없을 때만 ('할당 OOO', 군 주얼 인챈트 '효과 10% 증가').
+/// '모든 급습 스킬 레벨 +#'(stat_448592698|221)처럼 값이 있으면 번호까지가 id고 값은 보통 옵션처럼 건다 —
+/// 나눠 보내면 거래소가 0개를 돌려주고 브라우저는 '사용할 수 없는 옵션'으로 띄운다 (2026-12-18 사용자 확인)
+fn is_choice_id(defs: &Defs, section: &str, sid: &str) -> bool {
+    if !sid.contains('|') {
+        return false;
+    }
+    let text = [&defs.stats, &defs.en_stats].into_iter().find_map(|t| t.get(section).and_then(|t| t.text_of.get(sid)));
+    !text.is_some_and(|t| t.contains('#'))
+}
+
+/// 값이 크기가 아니라 번호인 스탯 — 같은 값만 같은 물건이라 최소·최대를 같게 건다.
+/// 군단 주얼(영웅적인 비극·죽지 않는 증오)의 '공적 #개 추모'·'영혼 #개를 더럽힌 것을 찬미함': # 가 시드 번호
+/// (2026-12-18 사용자 요청, 실검색 stat_3418580811|21 644개)
+const EXACT_STATS: &[&str] = &["explicit.stat_3418580811"];
+
+fn is_exact_stat(sid: &str) -> bool {
+    EXACT_STATS.contains(&sid.split('|').next().unwrap_or(sid))
+}
+
+/// 번호 스탯이면 최소값을 최대값에도 ('공적 4521개' → 4521 이상 4521 이하)
+fn exact_value(mut f: Value) -> Value {
+    if let Some(v) = f["value"]["min"].as_f64() {
+        f["value"]["max"] = json!(v);
+    }
+    f
+}
+
+/// choice: sid가 'id|선택지' 꼴의 선택지형 옵션 (is_choice_id)
+fn mod_filter_as(text: &str, sid: &str, negated: bool, current: Option<bool>, choice: bool) -> Value {
     let stripped = strip_ranges(text);
     // '#~# 추가'처럼 숫자 둘로 된 피해 옵션: 거래소는 두 수의 평균으로 갖고 있다 → 평균으로 건다
     let pair = pair_numbers(&stripped);
-    if current == Some(true) && !sid.contains('|') {
+    if current == Some(true) && !choice {
         if let Some((a, b)) = pair {
             return json!({"id": sid, "value": {"min": round2((a + b) / 2.0)}});
         }
@@ -1660,7 +1694,7 @@ fn mod_filter(text: &str, sid: &str, negated: bool, current: Option<bool>) -> Va
     // 선택지의 일부라 최소값으로 걸면 안 된다.
     // 단, 'pseudo_…|번호'(부여된 젬 보조 효과·이식 젬)는 번호까지가 id다 — 나눠 보내면 '알 수 없는 스탯'
     // (2026-12-03 실검색: imbued.pseudo_built_in_support|3435483009 967개, 나누면 오류)
-    if let Some((id, opt)) = sid.split_once('|') {
+    if let Some((id, opt)) = sid.split_once('|').filter(|_| choice) {
         if id.split_once('.').is_some_and(|(_, stat)| stat.starts_with("pseudo_")) {
             return json!({"id": sid});
         }
@@ -2026,9 +2060,13 @@ pub fn build_query_with(
                     info.intl_only.push(strip_ranges(&text));
                 }
                 // 숫자 없는 줄('항상 점화 유발')은 문구 틀이 정한 값으로 (그 외는 줄의 숫자로)
-                let filter_of = |sid: &str, negated: bool, value: Option<f64>| match value {
-                    Some(v) if !sid.contains('|') => fixed_filter(sid, v),
-                    _ => mod_filter(&text, sid, negated, current),
+                let filter_of = |sid: &str, negated: bool, value: Option<f64>| {
+                    let choice = is_choice_id(defs, section, sid);
+                    let f = match value {
+                        Some(v) if !choice => fixed_filter(sid, v),
+                        _ => mod_filter_as(&text, sid, negated, current, choice),
+                    };
+                    if is_exact_stat(sid) { exact_value(f) } else { f }
                 };
                 // 사용자가 고른 방향 (옵션 창의 ↑↓–)
                 let with_dir = |mut f: Value| {
@@ -2095,6 +2133,8 @@ pub fn build_query_with(
         let extra_of = |f: &Value, texts: &[String]| -> String {
             let sum = if texts.len() > 1 { "합계 " } else { "" };
             match (f["value"]["min"].as_f64(), f["value"]["max"].as_f64()) {
+                // 번호 스탯 (군단 주얼 시드): 같은 번호만
+                (Some(a), Some(b)) if a == b => format!(" ({sum}{}만)", short_g(a)),
                 (Some(m), _) => format!(" ({sum}{} 이상)", short_g(m)),
                 // 부호 뒤집힌 옵션: 아이템에 적힌 낱말 그대로 ('최소 20% 감소' / '최소 10% 증폭')
                 (None, Some(m)) => format!(" ({sum}최소 {} {})", short_g(-m), direction_word(&texts[0])),
@@ -3143,10 +3183,7 @@ pub fn run_search(
         hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(NetError::Other("매물 받기 스레드 오류".into())))).collect::<Result<_, _>>()
     })?;
     let mut listings: Vec<Listing> = fetched.into_iter().flatten().collect();
-    if split {
-        let sep = if info.note.is_empty() { "" } else { " · " };
-        info.note = format!("{}{sep}엑잘·디바인 가격 {}개 + 카오스 가격 {}개 (다른 화폐 매물은 뺌)", info.note, parts[0].2, parts[1].2);
-    }
+    // POE2는 늘 엑잘·신성 / 카오스 두 갈래라 결과 창에 따로 알리지 않는다 (2026-12-18 사용자 요청)
     if exact {
         let before = listings.len();
         listings.retain(|l| l.type_line.is_empty() || l.type_line == item.name);
@@ -3239,6 +3276,12 @@ mod tests {
         assert_eq!(pair_numbers("골렘이 주는 공격 물리 피해 3-7 추가"), Some((3.0, 7.0)));
         assert_eq!(pair_numbers("화염 저항 +30%"), None);
         assert_eq!(mod_filter("효과 10% 증가", "enchant.stat_1|23", false, Some(true))["value"]["option"], 23);
+        // 군단 주얼 시드 번호는 같은 값만
+        assert!(is_exact_stat("explicit.stat_3418580811|21") && !is_exact_stat("explicit.stat_448592698|221"));
+        assert_eq!(exact_value(json!({"id": "x", "value": {"min": 4521.0}}))["value"], json!({"min": 4521.0, "max": 4521.0}));
+        // 값이 있는 'id|번호'('모든 급습 스킬 레벨 +#')는 번호까지 id, 값은 현재값
+        let f = mod_filter_as("모든 급습 스킬 레벨 +2(1-2)", "explicit.stat_448592698|221", false, Some(true), false);
+        assert_eq!(f, json!({"id": "explicit.stat_448592698|221", "value": {"min": 2.0}}));
         assert_eq!(tier_ranges("24(25-20)% 감소"), vec![(25.0, 20.0)]);
         // 계층 범위 읽기: 현재값·앞 수·뒤 수 ('115-129'의 '-'는 이음표)
         assert_eq!(tier_rolls("+123(115-129) 최대 생명력"), vec![(123.0, 115.0, 129.0)]);
