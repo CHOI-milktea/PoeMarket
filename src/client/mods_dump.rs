@@ -204,7 +204,7 @@ fn mods_dump() {
                 lines.push(format!("[문구 없음: {} {}—{}]", st[i].0, st[i].1, st[i].2));
                 continue;
             };
-            let (names, d, _) = &descs[di];
+            let (names, d, hs) = &descs[di];
             let ranges: Vec<(i32, i32)> = names
                 .iter()
                 .map(|n| match st.iter().position(|s| &s.0 == n) {
@@ -218,7 +218,8 @@ fn mods_dump() {
             // 값이 맞는 문장 (조건이 있으면 최솟값으로 고른다), 없으면 대표 문장
             let line = d.0.iter().find(|l| l.3.is_some_and(|(lo, hi)| (lo..=hi).contains(&(ranges[0].0 as f64)))).or_else(|| d.0.get(d.1));
             if let Some(l) = line {
-                lines.push(fill(&l.0, &ranges));
+                let rule = d.0.iter().position(|x| std::ptr::eq(x, l)).and_then(|k| hs.get(k)).filter(|h| !h.trim().is_empty());
+                lines.push(fill(&l.0, &ranges) + &rule.map(|h| format!(" [규칙 {}]", h.trim())).unwrap_or_default());
             }
         }
 
@@ -371,6 +372,7 @@ fn render_mod(
     descs: &[(Vec<String>, crate::statdesc::Desc, Vec<String>)],
     by_stat: &HashMap<&str, Vec<usize>>,
     pick_max: bool,
+    lookup: &dyn Fn(u32, Option<i64>) -> Option<String>,
 ) -> Result<(Vec<String>, Vec<u32>, Option<(f64, f64)>), String> {
     let mut lines = Vec::new();
     let mut expect = Vec::new();
@@ -410,9 +412,26 @@ fn render_mod(
         // 표시 값: 스탯마다 규칙을 차례로
         let show = |k: usize, v: f64| -> Option<f64> { hs.iter().filter(|h| h.1 == k).try_fold(v, |v, h| convert(&h.0, v)) };
         let mut shown: Vec<(f64, f64, f64)> = Vec::new();
+        // 값이 이름으로 바뀌는 규칙('lesser_affinity', 'passive_hash' …): 거래소 사전의 'id|값' 문구에서 이름을 뽑는다
+        // (문장의 몇 번째 '#'인가, 이름, 스탯 번호)
+        let mut named: Option<(usize, String, usize)> = None;
         for (k, v) in vals.iter().enumerate() {
             let (Some(x), Some(a), Some(b)) = (show(k, v.0), show(k, v.1), show(k, v.2)) else {
-                return Err(format!("변환 모름 {}", handlers.get(li).cloned().unwrap_or_default()));
+                let rule = || format!("변환 모름 {}", handlers.get(li).cloned().unwrap_or_default());
+                // 값이 0—0이면 아이템마다 정해지는 것(믿음의 분광기 '모든 # 스킬 레벨 +#'의 스킬) → 사전의 아무 항목
+                let text = lookup(d.6, (v.1 != 0.0 || v.2 != 0.0).then_some(v.0 as i64)).ok_or_else(rule)?;
+                // 사전 문구는 이 '#' 하나만 이름으로 바뀌고 나머지 '#'는 그대로다
+                let parts: Vec<&str> = line.0.split('#').collect();
+                let (slot, name) = (0..parts.len().saturating_sub(1))
+                    .find_map(|j| {
+                        let name = text.strip_prefix(parts[..=j].join("#").as_str())?.strip_suffix(parts[j + 1..].join("#").as_str())?;
+                        (!name.is_empty() && !name.contains('#')).then(|| (j, name.to_string()))
+                    })
+                    .ok_or_else(rule)?;
+                // 게임은 이런 이름 뒤에 설명을 줄여 '(...)'를 붙이기도 한다 ('Lesser Aegis Affinity(...) 부여') — 최댓값판에서 그 꼴도 시험
+                named = Some((slot, if pick_max { format!("{name}(...)") } else { name }, k));
+                shown.push((v.0, v.0, v.0));
+                continue;
             };
             // 뒤집는 문장('감소')은 숫자를 양수로 보여 준다
             let f = |x: f64| if line.1 { x.abs() } else { x };
@@ -421,17 +440,26 @@ fn render_mod(
         // '#'를 차례로 채운다. 문장에 나오는 스탯은 값이 0이 아닌 것들 차례 (빈 스탯은 문장에 안 나온다고 본다)
         let mut out = String::new();
         let mut k = 0;
-        let order: Vec<usize> = (0..shown.len()).filter(|&k| vals[k].1 != 0.0 || vals[k].2 != 0.0).collect();
+        let order: Vec<usize> = (0..shown.len()).filter(|&k| (vals[k].1 != 0.0 || vals[k].2 != 0.0) && named.as_ref().is_none_or(|n| n.2 != k)).collect();
+        let mut slot = 0;
         for ch in line.0.chars() {
             if ch == '#' {
+                slot += 1;
+            }
+            if let Some((_, name, _)) = named.as_ref().filter(|n| ch == '#' && n.0 + 1 == slot) {
+                out.push_str(name);
+            } else if ch == '#' {
                 let Some(&s) = order.get(k) else { return Err(format!("자리 수 다름 {}", line.0)) };
                 let (x, a, b) = shown[s];
-                if x < 0.0 && out.ends_with('+') {
+                let plus = out.ends_with('+');
+                if x < 0.0 && plus {
                     out.pop();
                 }
                 out.push_str(&num_text(x));
                 if a != b {
-                    out.push_str(&format!("({}-{})", num_text(a), num_text(b)));
+                    // 0을 넘는 범위는 게임이 위쪽 끝에 부호를 붙인다: '화염 저항 -28(-40-+40)%' (벤토의 도박)
+                    let hi = if plus && a < 0.0 && b > 0.0 { format!("+{}", num_text(b)) } else { num_text(b) };
+                    out.push_str(&format!("({}-{hi})", num_text(a)));
                 }
                 ranges_seen.push((a, b));
                 k += 1;
@@ -449,7 +477,8 @@ fn render_mod(
 /// 베이스마다 붙을 수 있는 접두·접미 옵션(붙는 곳 '아이템')을 다 붙인 시험 아이템 — 최솟값판·최댓값판.
 /// 고를 베이스: 아이템 종류 Id가 `classes` 중 하나. 같은 종류·같은 태그 묶음의 베이스는 하나만(표의 마지막 줄).
 /// 붙는지는 게임 규칙대로: 옵션의 붙는 태그를 앞에서부터 보다가 베이스가 가진 첫 태그의 1·0 (col::SPAWN_ON)
-pub(crate) fn affix_items(ggpk: &Path, game: Game, classes: &[&str], labels: &crate::labels::Labels) -> R<Vec<AffixItem>> {
+/// `lookup(거래소 번호, 값)`: 값이 이름으로 바뀌는 줄에 쓸 거래소 사전 문구 ('explicit.stat_N|값', 값이 없으면 아무 항목)
+pub(crate) fn affix_items(ggpk: &Path, game: Game, classes: &[&str], labels: &crate::labels::Labels, lookup: &dyn Fn(u32, Option<i64>) -> Option<String>) -> R<Vec<AffixItem>> {
     let names = ["mods.datc64", "stats.datc64", "tags.datc64", "baseitemtypes.datc64", "itemclasses.datc64", "armourtypes.datc64", "shieldtypes.datc64", "weapontypes.datc64", "modfamily.datc64", "essencemods.datc64", "essencetargetitemcategories.datc64", "essences.datc64", "soulcores.datc64", "soulcorestats.datc64", "soulcorestatcategories.datc64"];
     let dirs: Vec<&str> = table_dirs(game).into_iter().chain(["data/balance/", "data/"]).collect();
     let paths: Vec<Vec<String>> = names.iter().map(|n| dirs.iter().map(|d| format!("{d}{n}")).collect()).collect();
@@ -590,7 +619,7 @@ pub(crate) fn affix_items(ggpk: &Path, game: Game, classes: &[&str], labels: &cr
             })
             .collect()
     };
-    let text_of = |m: usize| match render_mod(&stats_of(m), &descs, &by_stat, true) {
+    let text_of = |m: usize| match render_mod(&stats_of(m), &descs, &by_stat, true, &|_: u32, _: Option<i64>| None) {
         Ok((l, ..)) => l.join(" / "),
         Err(e) => format!("[{e}]"),
     };
@@ -624,6 +653,8 @@ pub(crate) fn affix_items(ggpk: &Path, game: Game, classes: &[&str], labels: &cr
     };
 
     let mut out = Vec::new();
+    // 고유 옵션 시험 아이템은 아이템 종류마다 하나 (같은 종류의 다른 태그 묶음엔 같은 고유 옵션이 다시 붙는다)
+    let mut unique_done: HashSet<String> = HashSet::new();
     for ((cid, tags_of), row) in groups {
         let base_name = bases.string(row, name_col).unwrap_or_default();
         // 베이스의 옵션 붙는 곳 (BaseItemTypes 120: 장비 1, 경로석 6, 주얼 11, 서판 36 — 2026-12-12 표 확인)
@@ -701,7 +732,7 @@ pub(crate) fn affix_items(ggpk: &Path, game: Game, classes: &[&str], labels: &cr
                 _ => dom == 1 && listed.is_empty() && core_cat.string(c, 0).as_deref() == Some("All"),
             }
         };
-        let render = |st: Vec<(String, i32, i32)>| match render_mod(&st, &descs, &by_stat, true) {
+        let render = |st: Vec<(String, i32, i32)>| match render_mod(&st, &descs, &by_stat, true, &|_: u32, _: Option<i64>| None) {
             Ok((l, ..)) => l.join(" / "),
             Err(e) => format!("[{e}]"),
         };
@@ -762,7 +793,7 @@ pub(crate) fn affix_items(ggpk: &Path, game: Game, classes: &[&str], labels: &cr
                     })
                     .collect();
                 let st = shown(st);
-                match render_mod(&st, &descs, &by_stat, pick_max) {
+                match render_mod(&st, &descs, &by_stat, pick_max, lookup) {
                     Ok((lines, expect, range)) if !lines.is_empty() => {
                         let kind = if mods.i32(m, col::GEN) == 1 { "접두어" } else { "접미어" };
                         let name = mods.string(m, col::NAME).filter(|n| !n.is_empty()).unwrap_or_else(|| "이름 없음".into());
@@ -823,7 +854,7 @@ pub(crate) fn affix_items(ggpk: &Path, game: Game, classes: &[&str], labels: &cr
             let ench_head = labels.enchant_header.iter().find(|h| h.contains("타락")).cloned().unwrap_or_else(|| "타락 향상".into());
             for (m, what) in ess_ms.iter().map(|&m| (m, "에센스")).chain(desecrated.iter().map(|&m| (m, "훼손"))).chain(influence.iter().map(|&m| (m, "영향"))).chain(corrupt.iter().map(|&m| (m, "타락"))).chain(upgrade.iter().map(|&m| (m, "희생"))) {
                 let id = mods.string(m, col::ID).unwrap_or_default();
-                match render_mod(&shown(stats_of(m)), &descs, &by_stat, pick_max) {
+                match render_mod(&shown(stats_of(m)), &descs, &by_stat, pick_max, lookup) {
                     Ok((lines, expect, range)) if !lines.is_empty() => {
                         let family = family_of(m);
                         if matches!(what, "에센스" | "훼손" | "영향") {
@@ -847,7 +878,7 @@ pub(crate) fn affix_items(ggpk: &Path, game: Game, classes: &[&str], labels: &cr
                 if own.is_empty() {
                     continue;
                 }
-                match render_mod(own, &descs, &by_stat, pick_max) {
+                match render_mod(own, &descs, &by_stat, pick_max, lookup) {
                     Ok((lines, expect, range)) if !lines.is_empty() => {
                         for l in &lines {
                             rune_body += &format!("{l} (rune)\n");
@@ -864,6 +895,55 @@ pub(crate) fn affix_items(ggpk: &Path, game: Game, classes: &[&str], labels: &cr
             let mods_part = format!("{enchant_body}--------\n{rune_body}--------\n{body}");
             let text = format!("아이템 종류: {}\n아이템 희귀도: 희귀\n시험 아이템\n{base_name}\n--------\n{props}아이템 레벨: 86\n--------\n{mods_part}", class_ko(row));
             let label = format!("{cid}_{}_extra_{}", tags_of.iter().filter(|t| *t != "default").cloned().collect::<Vec<_>>().join("+"), if pick_max { "max" } else { "min" });
+            out.push(AffixItem { label, text: text.trim_end().to_string(), mods: list, skipped, pools: String::new() });
+
+            // 고유 옵션 아이템 (생성 종류 3, 희생의 오브 강화 옵션 빼고): 고유 아이템마다 어떤 옵션이 붙는지는 클라이언트
+            // 표에 없어 종류의 옵션 붙는 곳 전체를 붙인다. '(특정)' 옵션은 그 수치가 의미 있는 베이스에만 —
+            // 방어 수치(방어도·회피·에너지 보호막·막기)는 방어구, 나머지 특정 옵션은 무기. 문구 꼴이 같은 것은 하나만
+            // (2026-12-21: 고유에만 있는 '(-40-+40)' 범위를 전수 점검이 못 잡아서 추가)
+            if unique_done.contains(&cid) {
+                continue;
+            }
+            let is_weapon = weapon_of.contains_key(&key);
+            let is_armour = def.iter().any(|&v| v > 0) || block_of.contains_key(&key);
+            let defence_local = |n: &str| ["armour", "evasion", "energy_shield", "physical_damage_reduction", "block"].iter().any(|w| n.contains(w));
+            let (mut body, mut list, mut skipped) = (String::new(), Vec::new(), Vec::new());
+            let mut shapes: HashSet<String> = HashSet::new();
+            // 고유 옵션은 저절로 붙는 옵션이 아니라 붙는 태그 검사(spawns)를 하지 않는다
+            let uniques = (0..mods.rows)
+                .filter(|&m| mods.i32(m, col::DOMAIN) == dom && mods.i32(m, col::GEN) == 3)
+                .filter(|&m| is_map || !mods.string(m, col::ID).unwrap_or_default().starts_with("Map"));
+            for m in uniques {
+                if has_tag(m, "upgraded_corruption_mod") {
+                    continue;
+                }
+                let id = mods.string(m, col::ID).unwrap_or_default();
+                let st = shown(stats_of(m));
+                if st.iter().any(|s| s.0.starts_with("local_") && !(if defence_local(&s.0) { is_armour } else { is_weapon })) {
+                    continue;
+                }
+                match render_mod(&st, &descs, &by_stat, pick_max, lookup) {
+                    Ok((lines, expect, range)) if !lines.is_empty() => {
+                        let shape: String = lines.join("\n").chars().filter(|c| !c.is_ascii_digit()).collect();
+                        if !shapes.insert(shape) {
+                            continue;
+                        }
+                        body += &format!("{{ 고유 속성 부여 }}\n{}\n", lines.join("\n"));
+                        let sel = vec![format!("mod:{}", list.len())];
+                        list.push(AffixMod { id, lines, expect, range, kind: "고유", family: family_of(m), section: "explicit", sel });
+                    }
+                    Ok(_) => skipped.push((id, "줄 없음".into())),
+                    Err(e) => skipped.push((id, e)),
+                }
+            }
+            if pick_max {
+                unique_done.insert(cid.clone());
+            }
+            if list.is_empty() {
+                continue;
+            }
+            let text = format!("아이템 종류: {}\n아이템 희귀도: 고유\n시험 고유\n{base_name}\n--------\n{props}아이템 레벨: 86\n--------\n{body}", class_ko(row));
+            let label = format!("{cid}_unique_{}", if pick_max { "max" } else { "min" });
             out.push(AffixItem { label, text: text.trim_end().to_string(), mods: list, skipped, pools: String::new() });
         }
     }

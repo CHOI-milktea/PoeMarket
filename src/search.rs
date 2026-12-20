@@ -19,7 +19,8 @@ use crate::watcher::Game;
 
 /// 옵션 문구에 붙는 롤 범위를 제거: '+37(36-45)%' → '+37%'.
 /// 괄호 안이 숫자·기호뿐일 때만 지우므로 설명용 괄호는 그대로 둔다.
-/// `re.sub(r"\s*\(\s*[\d.,\-–~ ]+\s*\)", "", text)`
+/// 양 끝에 부호가 붙은 범위도: '화염 저항 -28(-40-+40)%' → '화염 저항 -28%' (벤토의 도박, 2026-12-21 사용자 제보)
+/// `re.sub(r"\s*\(\s*[\d.,+\-–~ ]+\s*\)", "", text)`
 pub fn strip_ranges(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out: Vec<char> = Vec::with_capacity(chars.len());
@@ -29,8 +30,8 @@ pub fn strip_ranges(text: &str) -> String {
             if let Some(close) = chars[i + 1..].iter().position(|&c| c == ')') {
                 let inner = &chars[i + 1..i + 1 + close];
                 let ok = !inner.is_empty()
-                    && inner.iter().all(|&c| c.is_ascii_digit() || ".,-–~ ".contains(c) || c.is_whitespace())
-                    && inner.iter().any(|&c| c.is_ascii_digit() || ".,-–~ ".contains(c));
+                    && inner.iter().all(|&c| c.is_ascii_digit() || ".,+-–~ ".contains(c) || c.is_whitespace())
+                    && inner.iter().any(|&c| c.is_ascii_digit() || ".,-–~".contains(c)); // '(...)'(줄인 값)도 지운다
                 if ok {
                     while out.last().is_some_and(|c| c.is_whitespace()) {
                         out.pop(); // 괄호 앞 공백도 같이
@@ -1352,6 +1353,9 @@ pub fn mod_options_with(defs: &Defs, item: &ParsedItem, sd: Option<&StatDesc>) -
     if !item.corrupted && matches!(item.rarity.as_str(), "일반" | "마법" | "희귀" | "고유" | "젬") {
         out.push(("not_corrupted".into(), "타락 제외".into(), true, "flag"));
     }
+    if item.unidentified {
+        out.push(("unidentified".into(), "미확인".into(), true, "flag"));
+    }
     // 마법 아이템: 빈 접두어·접미어 자리도 값이라 비어 있는 쪽은 '빈 자리 1개'로 찾는 칸
     // (머리말로 셀 수 있는 복사일 때만, 2026-12-15 사용자 요청). '희귀도: 마법' 칸은 위쪽 옵션(available_options)
     if item.rarity == "마법" {
@@ -1641,11 +1645,14 @@ fn mod_filter(text: &str, sid: &str, negated: bool, current: Option<bool>) -> Va
     mod_filter_as(text, sid, negated, current, sid.contains('|'))
 }
 
-/// 'id|번호'가 선택지형인가 — 사전 문구에 값(#)이 없을 때만 ('할당 OOO', 군 주얼 인챈트 '효과 10% 증가').
-/// '모든 급습 스킬 레벨 +#'(stat_448592698|221)처럼 값이 있으면 번호까지가 id고 값은 보통 옵션처럼 건다 —
-/// 나눠 보내면 거래소가 0개를 돌려주고 브라우저는 '사용할 수 없는 옵션'으로 띄운다 (2026-12-18 사용자 확인)
-fn is_choice_id(defs: &Defs, section: &str, sid: &str) -> bool {
-    if !sid.contains('|') {
+/// 'id|번호'를 나눠 보내는 선택지형인가.
+/// POE2는 늘 아니다 — 거래소 사전에 선택지 목록 없이 'id|번호' 항목만 있고, 나눠 보내면 검색은 0개,
+/// 브라우저는 '사용할 수 없는 옵션'으로 띄운다 ('모든 급습 스킬 레벨 +#' 2026-12-18,
+/// 'Lesser Aegis Affinity 부여' 2026-12-21 사용자 확인. 통째로: 급습 78개·군단 주얼 644개).
+/// POE1은 사전 문구에 값(#)이 없을 때만 ('할당 OOO', 군 주얼 인챈트 '효과 10% 증가' — 나눠서 실검색 21개).
+/// 값이 있으면('투구에 장착된 스킬에 #레벨 …') 통째로 (실검색 45개)
+fn is_choice_id(defs: &Defs, game: Game, section: &str, sid: &str) -> bool {
+    if !sid.contains('|') || game == Game::Poe2 {
         return false;
     }
     let text = [&defs.stats, &defs.en_stats].into_iter().find_map(|t| t.get(section).and_then(|t| t.text_of.get(sid)));
@@ -1823,7 +1830,12 @@ pub fn build_query_with(
     let mut info = QueryInfo { title: item.search_label().to_string(), ..Default::default() };
     let sel = |k: &str| selected.contains(k);
 
-    if item.rarity == "고유" {
+    if item.rarity == "고유" && item.name.is_empty() {
+        // 미확인 고유: 이름을 모른다 → 베이스의 고유 전부 (2026-12-21 사용자 요청)
+        inner.insert("type".into(), json!(item.base_type));
+        set_filter(&mut filters, "type_filters", "rarity", json!({"option": "unique"}));
+        info.criteria = vec![format!("베이스: {}", item.base_type), "희귀도: 고유".into()];
+    } else if item.rarity == "고유" {
         inner.insert("name".into(), json!(item.name));
         if !item.base_type.is_empty() {
             inner.insert("type".into(), json!(item.base_type));
@@ -1925,6 +1937,11 @@ pub fn build_query_with(
         // 베이스나 카테고리로 찾으면 같은 베이스의 고유가 섞인다 (6연결 고급 로브 → 타불라 라사)
         set_filter(&mut filters, "type_filters", "rarity", json!({"option": "nonunique"}));
         info.criteria.push("고유 제외".into());
+    }
+    // 미확인: 확인한 매물은 옵션이 정해져 값이 다르다 → 미확인 매물만 (옵션 창 「미확인」, 기본 체크)
+    if sel("unidentified") && item.unidentified {
+        set_filter(&mut filters, "misc_filters", "identified", json!({"option": "false"}));
+        info.criteria.push("식별됨: 아니요".into());
     }
     if sel("not_corrupted") && !item.corrupted {
         set_filter(&mut filters, "misc_filters", "corrupted", json!({"option": "false"}));
@@ -2061,7 +2078,7 @@ pub fn build_query_with(
                 }
                 // 숫자 없는 줄('항상 점화 유발')은 문구 틀이 정한 값으로 (그 외는 줄의 숫자로)
                 let filter_of = |sid: &str, negated: bool, value: Option<f64>| {
-                    let choice = is_choice_id(defs, section, sid);
+                    let choice = is_choice_id(defs, item.game, section, sid);
                     let f = match value {
                         Some(v) if !choice => fixed_filter(sid, v),
                         _ => mod_filter_as(&text, sid, negated, current, choice),
@@ -3255,6 +3272,9 @@ mod tests {
         assert_eq!(strip_ranges("+37(36-45)%"), "+37%");
         assert_eq!(strip_ranges("번개 피해 1(1-3)~34(31-43) 추가"), "번개 피해 1~34 추가");
         assert_eq!(strip_ranges("(설명 괄호) 그대로"), "(설명 괄호) 그대로");
+        assert_eq!(strip_ranges("화염 저항 -28(-40-+40)%"), "화염 저항 -28%");
+        assert_eq!(strip_ranges("번개 저항 +33(-40-+40)%"), "번개 저항 +33%");
+        assert_eq!(strip_ranges("Lesser Aegis Affinity(...) 부여"), "Lesser Aegis Affinity 부여");
         assert_eq!(tier_mins("생명력 최대치 +123(115-129)"), vec![115.0]);
         assert_eq!(tier_mins("1(1-3)~34(31-43)"), vec![1.0, 31.0]);
         assert_eq!(mod_filter("+123(115-129) 최대 생명력", "x", false, None)["value"]["min"], 115.0);
@@ -4960,7 +4980,14 @@ mod affix {
         let data = crate::client::extract(ggpk, game).unwrap();
         let labels = crate::labels::Labels::with_client(&data.labels);
         crate::statdesc::install(game, crate::statdesc::StatDesc::new(data.stats));
-        let items = match crate::client::mods_dump::affix_items(ggpk, game, &classes, &labels) {
+        let lookup = |n: u32, v: Option<i64>| match v {
+            Some(v) => defs.stats["explicit"].text_of.get(&format!("explicit.stat_{n}|{v}")).cloned(),
+            None => {
+                let pre = format!("explicit.stat_{n}|");
+                defs.stats["explicit"].text_of.iter().filter(|(k, _)| k.starts_with(&pre)).min_by_key(|(k, _)| k.as_str()).map(|(_, t)| t.clone())
+            }
+        };
+        let items = match crate::client::mods_dump::affix_items(ggpk, game, &classes, &labels, &lookup) {
             Ok(i) => i,
             Err(e) => {
                 let all = crate::client::table_pairs(ggpk, game, "itemclasses.datc64").unwrap();
@@ -4968,6 +4995,8 @@ mod affix {
             }
         };
         let section_defs = |sec: &str| &defs.stats[sec];
+        // 거래소 사전의 스탯 id ('id|번호'는 번호 앞까지) — '거래소에 있는가'는 이것으로
+        let trade_ids: std::collections::HashSet<&str> = defs.stats.values().flat_map(|s| s.text_of.keys()).map(|k| k.split('|').next().unwrap_or(k)).collect();
         let _ = std::fs::create_dir_all(out_dir.join("affix_items"));
         let mut rep = String::new();
         let mut summary = String::new();
@@ -4995,9 +5024,12 @@ mod affix {
                 let (q, info) = build_query(&defs, &it, &sel, "securable", Variant::Auto);
                 let filters: Vec<&Value> = q["query"]["stats"].as_array().into_iter().flatten().flat_map(|g| g["filters"].as_array().into_iter().flatten()).collect();
                 let prefix = format!("{sec}.stat_");
-                let got: BTreeSet<u32> = filters.iter().filter_map(|f| f["id"].as_str()?.strip_prefix(prefix.as_str())?.parse().ok()).collect();
+                // 'id|번호'는 번호 앞까지가 스탯 번호
+                let got: BTreeSet<u32> = filters.iter().filter_map(|f| f["id"].as_str()?.strip_prefix(prefix.as_str())?.split('|').next()?.parse().ok()).collect();
+                // 형식: 보내는 id가 거래소 사전에 글자 그대로 있는가 (POE2 'id|번호'를 나눠 보내면 없는 id → 0개·'사용할 수 없는 옵션')
+                let bad_ids: Vec<&str> = filters.iter().filter_map(|f| f["id"].as_str()).filter(|id| !defs.stats.values().any(|s| s.text_of.contains_key(*id))).collect();
                 let want: BTreeSet<u32> = m.expect.iter().copied().collect();
-                let in_trade = |n: u32| explicit.text_of.contains_key(&format!("{sec}.stat_{n}"));
+                let in_trade = |n: u32| trade_ids.contains(format!("{sec}.stat_{n}").as_str());
                 let missing_trade: Vec<u32> = want.iter().copied().filter(|&n| !in_trade(n)).collect();
                 // 앱이 읽은 줄 (선택 키가 가리키는 것)
                 let read: Vec<String> = m
@@ -5015,6 +5047,8 @@ mod affix {
                     .collect();
                 let kind = if read != m.lines {
                     "줄 묶음 다름"
+                } else if !bad_ids.is_empty() {
+                    "형식 틀림"
                 } else if !info.unmatched.is_empty() {
                     if missing_trade.is_empty() { "못 이음" } else { "거래소에 없음" }
                 } else if want.iter().filter(|&&n| in_trade(n)).all(|n| got.contains(n))
@@ -5022,9 +5056,11 @@ mod affix {
                 {
                     // 정답 밖 번호는 거래소 문구가 정답과 같은 것만 ('정신력 #' 번호 둘 → '둘 중 하나' 묶음, 의도한 동작)
                     // 값: 스탯 하나·숫자 하나인 옵션은 기준값이 표시 범위 안인가
-                    let v = filters.first().and_then(|f| f["value"]["min"].as_f64().or_else(|| f["value"]["max"].as_f64())).map(f64::abs);
+                    // 0을 넘는 범위('(-40-+40)', 고유)는 부호째로, 나머지는 크기로 (뒤집힌 '감소' 줄은 부호가 반대)
+                    let v = filters.first().and_then(|f| f["value"]["min"].as_f64().or_else(|| f["value"]["max"].as_f64()));
+                    let inside = |v: f64, a: f64, b: f64| v >= a.min(b) - 1e-6 && v <= a.max(b) + 1e-6;
                     match (m.range, v) {
-                        (Some((a, b)), Some(v)) if filters.len() == 1 && (v < a.abs().min(b.abs()) - 1e-6 || v > a.abs().max(b.abs()) + 1e-6) => "값 범위 밖",
+                        (Some((a, b)), Some(v)) if filters.len() == 1 && !inside(v, a, b) && !inside(v.abs(), a.abs(), b.abs()) => "값 범위 밖",
                         _ if !missing_trade.is_empty() => "일부 거래소에 없음",
                         _ => "맞음",
                     }
@@ -5037,7 +5073,7 @@ mod affix {
                 if kind != "맞음" {
                     let _ = writeln!(
                         rep,
-                        "  [{kind}] {} {} 「{}」 정답 {sec} {:?}{} / 앱 {:?} {}{}",
+                        "  [{kind}] {} {} 「{}」 정답 {sec} {:?}{} / 앱 {:?} {}{}{}",
                         m.kind,
                         m.id,
                         m.lines.join(" / "),
@@ -5046,6 +5082,7 @@ mod affix {
                         got,
                         filters.first().map(|f| f["value"].to_string()).unwrap_or_default(),
                         if info.unmatched.is_empty() { String::new() } else { format!(" 못 이음 {:?}", info.unmatched) },
+                        if bad_ids.is_empty() { String::new() } else { format!(" 사전에 없는 id {bad_ids:?}") },
                     );
                 }
             }

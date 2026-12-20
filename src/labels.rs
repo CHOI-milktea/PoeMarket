@@ -21,6 +21,8 @@ pub struct Labels {
     pub twice_corrupted: Vec<String>,
     /// 부여된 젬 표시 ('부여된')
     pub imbued: Vec<String>,
+    /// 미확인 표시 줄
+    pub unidentified: Vec<String>,
     /// 부여된 젬의 보조 효과 줄 틀 ('1레벨 {0} 보조 효과 적용') — 거래소 '부여된' 구역 옵션
     pub built_in_support: Vec<String>,
     /// '아이템 레벨:' (용병 소환장은 '용병 레벨:')
@@ -84,6 +86,7 @@ impl Default for Labels {
             corrupted: v(&["타락", "Corrupted", "두 번 타락"]),
             twice_corrupted: v(&["두 번 타락"]),
             imbued: v(&["부여된", "Imbued"]),
+            unidentified: v(&["미확인", "Unidentified"]),
             built_in_support: v(&["1레벨 {0} 보조 효과 적용"]),
             item_level: v(&["아이템 레벨:", "Item Level:", "용병 레벨:"]),
             stack_size: v(&["중첩 개수:", "Stack Size:"]),

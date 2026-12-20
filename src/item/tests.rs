@@ -547,3 +547,15 @@ fn vestigial_unique() {
     assert!(it.marked.contains(&"저주의 영향을 받지 않음".to_string()));
     assert!(!it.marked.iter().any(|m| m.contains("막기")));
 }
+
+#[test]
+fn unidentified_unique() {
+    // 미확인 고유: 이름 줄 없이 베이스 한 줄 (2026-12-21 사용자 원문)
+    let it = p("아이템 종류: 주얼\n아이템 희귀도: 고유\n다이아몬드\n--------\n아이템 레벨: 82\n--------\n미확인\n--------\n패시브 스킬 트리에서 포인트를 할당한 주얼 슬롯에 장착하십시오. 우클릭하면 슬롯에서 제거됩니다.", Poe2);
+    assert!(it.unidentified);
+    assert_eq!((it.name.as_str(), it.base_type.as_str()), ("", "다이아몬드"));
+    assert_eq!(it.search_label(), "다이아몬드");
+    // 확인된 고유는 그대로
+    let it = p(UNIQUE, Poe1);
+    assert!(!it.unidentified);
+}

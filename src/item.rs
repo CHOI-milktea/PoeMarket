@@ -106,6 +106,8 @@ pub struct ParsedItem {
     pub other_props: Vec<(String, f64, &'static str)>,
     pub quality: u32,
     pub corrupted: bool,
+    /// 미확인 ('미확인' 줄). 고유·희귀는 이름 줄이 없어 첫 줄이 베이스다
+    pub unidentified: bool,
     /// 머리말로 센 접두어·접미어 수 (분열 포함). 머리말 없는 복사면 0 — has_headers로 가린다
     pub prefixes: usize,
     pub suffixes: usize,
@@ -353,6 +355,7 @@ pub fn parse_with(text: &str, game: Game, l: &Labels) -> Result<ParsedItem, Unsu
         other_props: Vec::new(),
         quality: 0,
         corrupted: false,
+        unidentified: false,
         twice_corrupted: false,
         raw: text.to_string(),
         sections: Vec::new(),
@@ -441,6 +444,9 @@ pub fn parse_with(text: &str, game: Game, l: &Labels) -> Result<ParsedItem, Unsu
             if has(&l.corrupted, line.trim()) {
                 item.corrupted = true;
             }
+            if has(&l.unidentified, line.trim()) {
+                item.unidentified = true;
+            }
             // 묶음 개수 '15/40' (천 단위 쉼표가 붙기도 한다)
             if let Some(rest) = l.stack_size.iter().find_map(|p| line.strip_prefix(p.as_str())) {
                 let n: String = rest.trim_start().chars().take_while(|c| *c != '/').filter(|c| c.is_ascii_digit()).collect();
@@ -457,6 +463,10 @@ pub fn parse_with(text: &str, game: Game, l: &Labels) -> Result<ParsedItem, Unsu
                 }
             }
         }
+    }
+    // 미확인 고유·희귀: 이름 줄 없이 베이스 한 줄 → 이름은 비우고 베이스로 (2026-12-21 사용자 요청)
+    if item.unidentified && matches!(item.rarity.as_str(), "고유" | "희귀") && item.base_type.is_empty() {
+        item.base_type = std::mem::take(&mut item.name);
     }
 
     // 용병 소환장: '빌드:' 구획 다음 구획마다 스킬 이름 한 줄과 보조 젬 줄들, 끝에 설명문
