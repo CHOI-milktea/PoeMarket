@@ -1777,21 +1777,14 @@ impl Overlay {
             };
             bands.push(Band { boxed, after, ..Default::default() });
         }
-        // 맨 밑 정보 띠 (참고용이라 회색 — 시세 줄에 눈이 가게): '1시간 전 체결 …… 1,240개 · 17,980× [그림]'
+        // 맨 밑 정보 띠 (참고용이라 회색 — 시세 줄에 눈이 가게): '체결 …… 1시간 전 · 1,240개 · 17,980× [그림]'
         let dim = |t: &str| vec![Seg::Text(t.to_string(), Font::Sm, DIM)];
         for (k, v) in &view.info {
-            let (label, val) = match v {
-                InfoVal::Money(m) => (k.clone(), small_money(game, &m.amount, &m.cur, FG)),
-                InfoVal::TextMoney(t, m) => {
-                    // t = '1시간 전 · 1,240개'
-                    let (label, n) = match t.split_once(" · ") {
-                        Some((ago, n)) => (format!("{ago} {k}"), n),
-                        None => (k.clone(), t.as_str()),
-                    };
-                    (label, [dim(&format!("{n} · ")), small_money(game, &m.amount, &m.cur, DIM)].concat())
-                }
+            let val = match v {
+                InfoVal::Money(m) => small_money(game, &m.amount, &m.cur, FG),
+                InfoVal::TextMoney(t, m) => [dim(&format!("{t} · ")), small_money(game, &m.amount, &m.cur, DIM)].concat(),
             };
-            bands.push(Band { after: dim(&label), right: vec![val], ..Default::default() });
+            bands.push(Band { after: dim(k), right: vec![val], ..Default::default() });
         }
         c.push(Line::Bands(bands));
         // 인게임 시세: 거래가 있던 시간대를 한 칸씩 (거래 없는 시간은 건너뛴다). 끝이면 흐리게
