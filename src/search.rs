@@ -908,8 +908,9 @@ pub fn scope_options(defs: &Defs, item: &ParsedItem) -> Vec<Opt> {
     let group = group_category(defs, &cat.0);
     let top = cat.0.split('.').next().unwrap_or("");
     let slot_gear = matches!(top, "weapon" | "armour" | "accessory" | "jewel" | "heistequipment");
-    // 스킬 군 주얼은 크기(대형/중형/소형)가 곧 물건이라 베이스로 찾는다 — 카테고리면 크기가 섞인다
-    let default = if slot_gear && cat.0 != "jewel.cluster" { "cat" } else { "base" };
+    // 스킬 군 주얼은 크기(대형/중형/소형)가 곧 물건이라 베이스로 찾는다 — 카테고리면 크기가 섞인다.
+    // 일반(흰색) 아이템은 옵션이 없어 베이스가 곧 값이다 → 베이스 (2026-12-21 사용자 요청)
+    let default = if slot_gear && cat.0 != "jewel.cluster" && item.rarity != "일반" { "cat" } else { "base" };
     let mut out = vec![("base".to_string(), "베이스".to_string(), default == "base"), ("cat".to_string(), cat.1, default == "cat")];
     if let Some(g) = group {
         out.push(("hand".into(), g.1, default == "hand"));
@@ -973,6 +974,15 @@ pub fn defence_targets(item: &ParsedItem) -> Vec<(&'static str, &'static str, f6
             Some((key, label, v, scale))
         })
         .collect()
+}
+
+/// 20퀄을 넘는 장비(타락 등): 퀄리티 N% 이상 (기본은 끔). 20 이하는 누구나 맞출 수 있어 값과 무관하다
+pub fn quality_options(item: &ParsedItem) -> Vec<Opt> {
+    if item.quality > 20 && item.gem_quality.is_none() {
+        vec![("quality".into(), format!("퀄리티 {}%+", item.quality), false)]
+    } else {
+        Vec::new()
+    }
 }
 
 pub fn defence_options(item: &ParsedItem) -> Vec<Opt> {
@@ -1947,6 +1957,10 @@ pub fn build_query_with(
         set_filter(&mut filters, "misc_filters", "corrupted", json!({"option": "false"}));
         // 옵션 창은 「타락 제외」, 조건 목록은 다른 필터처럼 '이름: 값' (2026-12-10 사용자)
         info.criteria.push("타락: 아니요".into());
+    }
+    if sel("quality") && item.quality > 20 && item.gem_quality.is_none() {
+        set_filter(&mut filters, "misc_filters", "quality", json!({"min": item.quality}));
+        info.criteria.push(format!("퀄리티 {}% 이상", item.quality));
     }
     if let (true, Some(l)) = (sel("ilvl"), item.item_level) {
         set_filter(&mut filters, "misc_filters", "ilvl", json!({"min": l}));

@@ -256,7 +256,7 @@ struct Group {
 
 /// 화면 하나를 만드는 순서 — 글자 크기를 바꾸면 같은 내용을 다시 그리는 데 쓴다.
 /// 옵션 창 맨 위에서 한 줄에 나란히 놓는 짧은 체크 칸
-const ROW_KEYS: [&str; 2] = ["ilvl", "rarity"];
+const ROW_KEYS: [&str; 3] = ["ilvl", "quality", "rarity"];
 
 #[derive(Clone)]
 pub enum Line {
