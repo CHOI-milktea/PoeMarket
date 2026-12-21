@@ -50,6 +50,23 @@ fn ninja_types_base(game: Game) -> &'static [&'static str] {
     }
 }
 
+/// poe.ninja 고유 아이템 시세 종류 (창고 매물 시세 stash/current/item/overview — 교환 시세와 주소가 다르다).
+/// 2026-12-21 사이트가 부르는 주소로 확인 (POE2 유물은 'UniqueSanctumRelics')
+fn ninja_unique_types(game: Game) -> &'static [&'static str] {
+    match game {
+        Game::Poe1 => &["UniqueWeapon", "UniqueArmour", "UniqueAccessory", "UniqueFlask", "UniqueJewel", "UniqueMap", "UniqueRelic", "UniqueTincture"],
+        Game::Poe2 => &[
+            "UniqueWeapons", "UniqueArmours", "UniqueAccessories", "UniqueFlasks", "UniqueCharms", "UniqueJewels", "UniqueSanctumRelics",
+            "UniqueTablets",
+        ],
+    }
+}
+
+/// poe.ninja 고유 줄의 열쇠: 'u|영어 이름|영어 베이스|링크|변형' (POE1은 링크·변형마다 줄이 따로다)
+pub fn ninja_unique_key(name: &str, base: &str, links: Option<u64>, variant: &str) -> String {
+    format!("u|{name}|{base}|{}|{variant}", links.map(|l| l.to_string()).unwrap_or_default())
+}
+
 fn global_static(game: Game) -> &'static str {
     match game {
         Game::Poe1 => "https://www.pathofexile.com/api/trade/data/static",
@@ -349,6 +366,28 @@ impl Prices {
 
     pub fn has_ninja(&self) -> bool {
         !self.ninja.is_empty()
+    }
+
+    /// poe.ninja 줄 (교환 시세는 static id, 고유는 ninja_unique_key)
+    pub fn ninja_line(&self, key: &str) -> Option<&NinjaLine> {
+        self.ninja.get(key)
+    }
+
+    #[cfg(test)]
+    pub fn ninja_unique_count(&self) -> usize {
+        self.ninja.keys().filter(|k| k.starts_with("u|")).count()
+    }
+
+    /// poe.ninja 고유 줄들: 이 영어 이름·베이스의 (링크, 변형, 줄)
+    pub fn ninja_uniques(&self, name: &str, base: &str) -> Vec<(Option<u64>, &str, &NinjaLine)> {
+        let pre = format!("u|{name}|{base}|");
+        self.ninja
+            .iter()
+            .filter_map(|(k, l)| {
+                let (links, variant) = k.strip_prefix(&pre)?.split_once('|')?;
+                Some((links.parse().ok(), variant, l))
+            })
+            .collect()
     }
 
     /// 인게임 화폐 교환소에서 거래되는 품목인지 (static 카테고리 단위)
@@ -1074,7 +1113,8 @@ impl Warm {
         if let Some(lines) = cache
             .load("ninja_cache.json", &self.key(), "lines", Some(INDEX_TTL))
             .and_then(|v| serde_json::from_value::<HashMap<String, NinjaLine>>(v).ok())
-            .filter(|l| !l.is_empty())
+            // 고유 시세가 없는 예전 캐시는 낡은 것으로 (고유 시세를 넣기 전에 받은 것)
+            .filter(|l| !l.is_empty() && l.keys().any(|k| k.starts_with("u|")))
         {
             self.ninja = Arc::new(lines);
             self.ninja_at = now();
@@ -1276,27 +1316,56 @@ fn ninja_types_merged(game: Game, saved: &Option<Vec<String>>) -> Vec<String> {
 const NINJA_WORKERS: usize = 4;
 
 /// poe.ninja 교환 시세를 종류마다 받는다 (NINJA_WORKERS개씩 동시). → (static id → 줄, 전부 받았나)
+/// 고유 아이템 시세도 같이 받는다 ('u|…' 열쇠, ninja_unique_key)
 fn fetch_ninja_lines(http: &Http, game: Game, league: &str, types: &[String]) -> (HashMap<String, NinjaLine>, bool) {
     let prefix = game_key(game);
     let mut lines: HashMap<String, NinjaLine> = HashMap::new();
     let mut complete = true;
-    for batch in types.chunks(NINJA_WORKERS) {
-        let got: Vec<Option<Value>> = std::thread::scope(|s| {
+    // (주소, 고유인가): 교환 시세 종류 다음에 고유
+    let urls: Vec<(String, bool)> = types
+        .iter()
+        .map(|t| (format!("{NINJA_BASE}/{prefix}/api/economy/exchange/current/overview?league={}&type={t}", quote(league)), false))
+        .chain(ninja_unique_types(game).iter().map(|t| (format!("{NINJA_BASE}/{prefix}/api/economy/stash/current/item/overview?league={}&type={t}", quote(league)), true)))
+        .collect();
+    for batch in urls.chunks(NINJA_WORKERS) {
+        let got: Vec<(Option<Value>, bool)> = std::thread::scope(|s| {
             let hs: Vec<_> = batch
                 .iter()
-                .map(|t| {
-                    let url = format!("{NINJA_BASE}/{prefix}/api/economy/exchange/current/overview?league={}&type={t}", quote(league));
-                    s.spawn(move || http.get(&url, 8).ok().filter(|r| r.status == 200).and_then(|r| r.json()))
-                })
+                .map(|(url, unique)| (s.spawn(move || http.get(url, 15).ok().filter(|r| r.status == 200).and_then(|r| r.json())), *unique))
                 .collect();
-            hs.into_iter().map(|h| h.join().ok().flatten()).collect()
+            hs.into_iter().map(|(h, u)| (h.join().ok().flatten(), u)).collect()
         });
         // 종류 순서대로 넣는다 (같은 id가 여러 종류에 있으면 앞의 것 — 차례로 받던 때와 같게)
-        for v in got {
+        for (v, unique) in got {
             let Some(v) = v else {
                 complete = false;
                 continue;
             };
+            if unique {
+                // POE2 primaryValue(신성) · POE1 chaosValue(카오스) — 교환 시세 줄의 p와 같은 단위.
+                // 환산 환율도 이 응답의 것으로 ('rate|stash|화폐' = 그 화폐 1개의 값) — poe.ninja 화면과 같은 값이 나오게
+                // (교환 시세 줄로 바꾸면 영웅적인 비극 7.0이 7.9 카오스로 달라졌다)
+                let rate = |r: f64| NinjaLine { p: Some(r), v: None, c: None, d: None };
+                for (id, r) in v["core"]["rates"].as_object().into_iter().flatten() {
+                    if let Some(r) = r.as_f64().filter(|r| *r > 0.0) {
+                        lines.entry(format!("rate|stash|{id}")).or_insert_with(|| rate(1.0 / r));
+                    }
+                }
+                for line in v["lines"].as_array().into_iter().flatten() {
+                    if let (Some(c), Some(d)) = (line["chaosValue"].as_f64(), line["divineValue"].as_f64().filter(|d| *d > 0.0)) {
+                        lines.entry("rate|stash|divine".into()).or_insert_with(|| rate(c / d));
+                    }
+                    let (Some(name), Some(base)) = (line["name"].as_str(), line["baseType"].as_str()) else { continue };
+                    let key = ninja_unique_key(name, base, line["links"].as_u64(), line["variant"].as_str().unwrap_or(""));
+                    lines.entry(key).or_insert_with(|| NinjaLine {
+                        p: line["primaryValue"].as_f64().or_else(|| line["chaosValue"].as_f64()),
+                        v: line["listingCount"].as_f64(),
+                        c: line["sparkLine"]["totalChange"].as_f64(),
+                        d: day_change(&line["sparkLine"]["data"]),
+                    });
+                }
+                continue;
+            }
             let rows = v["lines"].as_array().into_iter().flatten().chain(v["core"]["lines"].as_array().into_iter().flatten());
             for line in rows {
                 if let Some(id) = line["id"].as_str() {

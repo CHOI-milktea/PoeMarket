@@ -504,7 +504,9 @@ fn show_answer(it: Box<item::ParsedItem>, answer: engine::Answer, pos: (i32, i32
             if !blocked.is_empty() {
                 log!("  거래소 검색 불가 옵션 (고를 수 없게): {}개", blocked.len());
             }
-            overlay::with(|o| o.show_options(pos, &title, dps, &scope, &opts, &radio, &mods, &merc, &conds, &blocked));
+            // 고유: poe.ninja 시세 (시세가 준비됐을 때만 — 검색 전에도 보이게, 2026-12-21 사용자 요청)
+            let ninja = ENGINE.get().and_then(|e| e.prices(it.game)).and_then(|p| engine::ninja_unique(&p, &it)).map(|m| (it.game, m));
+            overlay::with(|o| o.show_options(pos, &title, dps, &scope, &opts, &radio, &mods, &merc, &conds, &blocked, ninja));
             with(|s| s.current = Some(it));
         }
     }

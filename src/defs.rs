@@ -21,6 +21,8 @@ pub const DEFS_TTL: f64 = 4.0 * 3600.0;
 const EN_RETRY: f64 = 3600.0;
 /// 정의 캐시에서 영어 옵션 사전의 종류 이름
 const EN_STATS: &str = "stats_en";
+/// 정의 캐시에서 영어 아이템 목록의 종류 이름 (고유 이름을 poe.ninja의 영어 이름과 잇는다)
+const EN_ITEMS: &str = "items_en";
 
 pub fn api_name(game: Game) -> &'static str {
     match game {
@@ -41,7 +43,7 @@ pub fn game_key(game: Game) -> &'static str {
 /// 정의 4종 중 하나라도 하루가 지났거나(또는 없거나) 다른 리그 것이면 true — get_def가 새로 받을 조건과 같다
 pub fn needs_refresh(cache: &Cache, game: Game, league: Option<&str>) -> bool {
     let stamps = cache.def_stamps(game_key(game));
-    ["static", "items", "stats", "filters", EN_STATS].iter().any(|kind| {
+    ["static", "items", "stats", "filters", EN_STATS, EN_ITEMS].iter().any(|kind| {
         match stamps.get(&format!("{}|{kind}", game_key(game))) {
             None => true,
             Some((ts, lg)) => {
@@ -81,14 +83,19 @@ pub fn get_def(http: Option<&Http>, cache: &Cache, game: Game, kind: &str, leagu
 /// 글로벌(영어) 거래소의 옵션 사전 원문. 리그와 상관없이 하루 단위로 남긴다.
 /// 못 받으면 낡은 것을 쓰고(없으면 빈 사전), 한 시간 뒤에 다시 받아 본다.
 pub fn get_en_stats(http: Option<&Http>, cache: &Cache, game: Game, disk: Option<DiskDef>) -> Option<Box<RawValue>> {
-    let key = format!("{}|{EN_STATS}", game_key(game));
+    get_en(http, cache, game, "stats", disk)
+}
+
+/// 글로벌(영어) 거래소의 정의 한 종류 ('stats' · 'items'). 받는 규칙은 get_en_stats와 같다
+pub(crate) fn get_en(http: Option<&Http>, cache: &Cache, game: Game, kind: &str, disk: Option<DiskDef>) -> Option<Box<RawValue>> {
+    let key = format!("{}|{kind}_en", game_key(game));
     if let Some((ts, _, _)) = &disk {
         if http.is_none() || now() - ts < DEFS_TTL {
             return disk.map(|d| d.2);
         }
     }
     let http = http?;
-    let url = format!("https://www.pathofexile.com/api/{}/data/stats", api_name(game));
+    let url = format!("https://www.pathofexile.com/api/{}/data/{kind}", api_name(game));
     let fresh = http
         .get(&url, 20)
         .ok()
@@ -105,7 +112,7 @@ pub fn get_en_stats(http: Option<&Http>, cache: &Cache, game: Game, disk: Option
             let old = disk.map(|d| d.2);
             let empty = RawValue::from_string("[]".into()).ok()?;
             cache.save_def_at(&key, None, old.as_deref().unwrap_or(&empty), now() - DEFS_TTL + EN_RETRY);
-            crate::log!("  영어 옵션 사전을 받지 못했습니다 (한 시간 뒤 다시)");
+            crate::log!("  영어 정의({kind})를 받지 못했습니다 (한 시간 뒤 다시)");
             old
         }
     }
@@ -138,8 +145,13 @@ pub struct ItemCat {
     pub entries: Vec<ItemEntry>,
 }
 
+#[derive(Deserialize, Default)]
+pub struct ItemFlags {
+    #[serde(default)]
+    pub unique: bool,
+}
+
 #[derive(Deserialize)]
-#[allow(dead_code)] // name은 아직 쓰지 않는다
 pub struct ItemEntry {
     #[serde(default, rename = "type")]
     pub type_: String,
@@ -149,6 +161,8 @@ pub struct ItemEntry {
     pub name: Option<String>,
     #[serde(default)]
     pub disc: Option<String>,
+    #[serde(default)]
+    pub flags: ItemFlags,
 }
 
 /// static 품목 하나 (화폐·조각·에센스·점술 카드 …)
@@ -187,6 +201,9 @@ pub struct Defs {
     /// 엔드게임 필터 (id, 이름, 도움말) — map_bonus '경로석 출현 확률', map_iir '경로석 IIR'(아이템 희귀도 증가) …
     /// 경로석 보상 합계 속성 줄을 이 필터로 검색한다
     pub map_filters: Vec<(String, String, String)>,
+    /// 고유 (한글 이름, 한글 베이스) → (영어 이름, 영어 베이스). poe.ninja 고유 시세를 찾는 다리.
+    /// 한국·글로벌 거래소의 고유 목록은 같은 차례다 (2026-12-21 확인: POE2 846개·POE1 1,572개, 묶음·베이스 대응 모두 일치)
+    pub unique_en: HashMap<(String, String), (String, String)>,
 }
 
 /// 옵션 문구 → 스탯 id 사전.
@@ -347,6 +364,28 @@ pub fn strip_counts(text: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// 고유 이름 다리: 묶음마다 고유만 차례로 짝짓는다. 묶음의 고유 수가 다르면(한쪽에만 새 고유) 그 묶음은 건너뛴다.
+/// 짝의 베이스가 서로 어긋나면(같은 영어 베이스가 다른 한글 베이스로) 차례가 밀린 것 — 그 묶음은 버린다
+fn unique_bridge(ko: &[ItemCat], en: &[ItemCat]) -> HashMap<(String, String), (String, String)> {
+    let uniques = |c: &ItemCat| -> Vec<(String, String)> {
+        c.entries.iter().filter(|e| e.flags.unique).map(|e| (e.name.clone().unwrap_or_default(), e.type_.clone())).collect()
+    };
+    let mut out = HashMap::new();
+    for k in ko {
+        let Some(e) = en.iter().find(|e| e.id == k.id) else { continue };
+        let (ku, eu) = (uniques(k), uniques(e));
+        if ku.len() != eu.len() {
+            continue;
+        }
+        let mut base: HashMap<&str, &str> = HashMap::new();
+        if ku.iter().zip(&eu).any(|(a, b)| *base.entry(b.1.as_str()).or_insert(a.1.as_str()) != a.1) {
+            continue;
+        }
+        out.extend(ku.into_iter().zip(eu));
+    }
+    out
+}
+
 /// 거래소 아이템 목록에서 '장비'인 묶음. 이 베이스를 가진 아이템은 이름이 무엇이든
 /// 화폐 교환소 품목이 아니다 (고유 허리띠 '인내'가 점술 카드 '인내'로 넘어가던 문제).
 const EQUIP_GROUPS: [&str; 7] = ["accessory", "armour", "weapon", "jewel", "flask", "tincture", "heistequipment"];
@@ -357,12 +396,13 @@ impl Defs {
         let gk = game_key(game);
         let mut disk = cache.load_defs(gk);
         let mut take = |kind: &str| disk.remove(&format!("{gk}|{kind}"));
-        let (d_static, d_items, d_stats, d_filters, d_en) = (take("static"), take("items"), take("stats"), take("filters"), take(EN_STATS));
+        let (d_static, d_items, d_stats, d_filters, d_en, d_en_items) = (take("static"), take("items"), take("stats"), take("filters"), take(EN_STATS), take(EN_ITEMS));
         let statics_raw = get_def(http, cache, game, "static", league, d_static)?;
         let items_raw = get_def(http, cache, game, "items", league, d_items)?;
         let stats_raw = get_def(http, cache, game, "stats", league, d_stats);
         let filters_raw = get_def(http, cache, game, "filters", league, d_filters);
         let en_raw = get_en_stats(http, cache, game, d_en);
+        let en_items_raw = get_en(http, cache, game, "items", d_en_items);
 
         let cats: Vec<StaticCat> = serde_json::from_str(statics_raw.get()).ok()?;
         let mut statics = Vec::new();
@@ -407,6 +447,7 @@ impl Defs {
             flags: HashMap::new(),
             map_filters: Vec::new(),
             pseudo_flags: Vec::new(),
+            unique_en: HashMap::new(),
         };
         if let Some(raw) = stats_raw {
             defs.load_stats(raw.get());
@@ -416,6 +457,9 @@ impl Defs {
         }
         if let Some(raw) = en_raw {
             defs.en_stats = en_tables(raw.get());
+        }
+        if let Some(en) = en_items_raw.and_then(|r| serde_json::from_str::<Vec<ItemCat>>(r.get()).ok()) {
+            defs.unique_en = unique_bridge(&defs.items, &en);
         }
         Some(defs)
     }

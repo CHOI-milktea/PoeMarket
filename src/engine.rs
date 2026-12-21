@@ -478,7 +478,8 @@ impl Engine {
         if let Some(r) = key.as_deref().and_then(|k| self.reuse(k)) {
             return Ok(r);
         }
-        let r = run_search(http, &defs, prices.as_deref(), item, &league, selected, &sc)?;
+        let mut r = run_search(http, &defs, prices.as_deref(), item, &league, selected, &sc)?;
+        r.ninja = prices.as_deref().and_then(|p| ninja_unique(p, item));
         if let Some(k) = key {
             let mut recent = self.recent.lock().unwrap();
             recent.retain(|(kk, t, _)| *kk != k && t.elapsed().as_secs() < REUSE_SECS);
@@ -687,6 +688,42 @@ fn stack_value(p: &Prices, item: Option<&str>, stack: Option<u32>, price: f64, i
         return None;
     }
     Some((format!("×{}", group(n)), Money { amount: fmt(amount), cur: cur.to_string(), name: String::new() }))
+}
+
+/// 고유 아이템의 poe.ninja 시세 (국제 서버 매물 기준, 옵션 수치는 보지 않는 고유당 값 하나).
+/// 화폐는 묶음 값과 같은 차례: POE2 엑잘 → 카오스 1개 이상이면 카오스 → 신성 1개 이상이면 신성, POE1 카오스 → 신성.
+/// 환율은 poe.ninja 고유 시세 응답의 것 (poe.ninja 화면과 같은 값). POE1은 링크(5·6링크면 그 줄, 아니면 링크 없는 줄)를 맞추고,
+/// 변형이 여럿이면 매물이 가장 많은 줄
+pub fn ninja_unique(p: &Prices, item: &ParsedItem) -> Option<Money> {
+    if item.rarity != "고유" || item.name.is_empty() {
+        return None;
+    }
+    let (en_name, en_base) = p.defs.unique_en.get(&(item.name.clone(), item.base_type.clone()))?;
+    let want_links = (item.max_links >= 5).then_some(item.max_links as u64);
+    let line = p
+        .ninja_uniques(en_name, en_base)
+        .into_iter()
+        .filter(|(links, _, l)| *links == want_links && l.p.is_some_and(|v| v > 0.0))
+        .max_by(|a, b| a.2.v.unwrap_or(0.0).total_cmp(&b.2.v.unwrap_or(0.0)))?
+        .2;
+    let v = line.p?;
+    // 고유 시세 응답의 환율 → 없으면 교환 시세 줄
+    let rate = |id: &str| [format!("rate|stash|{id}"), id.to_string()].iter().find_map(|k| p.ninja_line(k).and_then(|l| l.p)).filter(|r| *r > 0.0);
+    let (amount, cur) = match p.game {
+        // POE2 값은 신성 단위, 엑잘·카오스 줄의 p는 그 1개의 신성 값
+        Game::Poe2 => match (rate("chaos"), rate("exalted")) {
+            _ if v >= 1.0 => (v, "divine"),
+            (Some(c), _) if v >= c => (v / c, "chaos"),
+            (_, Some(e)) => (v / e, "exalted"),
+            _ => (v, "divine"),
+        },
+        // POE1 값은 카오스 단위, 신성 줄의 p는 신성 1개의 카오스 값
+        Game::Poe1 => match rate("divine") {
+            Some(d) if v >= d => (v / d, "divine"),
+            _ => (v, "chaos"),
+        },
+    };
+    Some(Money { amount: fmt(amount), cur: cur.to_string(), name: String::new() })
 }
 
 /// 1개당 가격. 1 기준화폐보다 싸면 '몇 개 = 1 카오스'도 (줄을 바꿔서)
@@ -1523,4 +1560,32 @@ mod idle_memory_test {
         assert!(c < IDLE_MAX_MB);
     }
 
+}
+
+/// 고유 poe.ninja 시세 (온라인 — poe.ninja·GGG 국제 서버만, 카카오에는 요청하지 않는다. 정의가 낡았으면 멈춘다).
+/// `NINJA_CACHE_DIR=<캐시 사본> GAME=poe2|poe1 LEAGUE=… ITEMS=a.txt;b.txt cargo test --profile fast ninja_unique_live -- --ignored --nocapture`
+#[cfg(test)]
+mod ninja_live {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn ninja_unique_live() {
+        let Ok(dir) = std::env::var("NINJA_CACHE_DIR") else { return };
+        let game = if std::env::var("GAME").as_deref() == Ok("poe1") { Game::Poe1 } else { Game::Poe2 };
+        let league = std::env::var("LEAGUE").unwrap_or_else(|_| "Conquerors of Wraeclast".into());
+        let cache = Cache::new(std::path::PathBuf::from(dir));
+        let http = Http::new().unwrap();
+        crate::defs::get_en(Some(&http), &cache, game, "items", None).expect("영어 아이템 목록");
+        assert!(!crate::defs::needs_refresh(&cache, game, Some(&league)), "정의가 낡아 카카오에 요청하게 된다 — 멈춤");
+        let t0 = std::time::Instant::now();
+        let p = Warm::new(game, league).refresh(Some(&http), &cache).expect("시세");
+        println!("받기 {:.1}초, 고유 다리 {}개, poe.ninja 고유 줄 {}개", t0.elapsed().as_secs_f64(), p.defs.unique_en.len(), p.ninja_unique_count());
+        for f in std::env::var("ITEMS").unwrap_or_default().split(';').filter(|f| !f.is_empty()) {
+            let text = std::fs::read_to_string(f).unwrap();
+            let it = crate::item::parse(&text, game).unwrap();
+            let en = p.defs.unique_en.get(&(it.name.clone(), it.base_type.clone()));
+            println!("{} / {} → {en:?} → {:?}", it.name, it.base_type, ninja_unique(&p, &it).map(|m| format!("{}× {}", m.amount, m.cur)));
+        }
+    }
 }

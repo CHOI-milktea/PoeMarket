@@ -2910,6 +2910,8 @@ pub struct SearchResult {
     pub note: String,
     pub status_text: String,
     pub criteria: Vec<String>,
+    /// 고유: poe.ninja 시세 (결과 창 제목 줄 오른쪽 끝, 2026-12-21 사용자 요청)
+    pub ninja: Option<crate::engine::Money>,
 }
 
 /// POE2 검색 경로에 realm 세그먼트('poe2')가 붙는지 (0 = 모름, 1 = 붙음, 2 = 안 붙음)
@@ -3225,6 +3227,7 @@ pub fn run_search(
         info.note = format!("{}{sep}카카오 거래소에 아직 없는 옵션이 있어 브라우저 열기는 막음 ({})", info.note, info.intl_only.join(", "));
     }
     Ok(SearchResult {
+        ninja: None,
         game: item.game,
         label: info.title,
         league: league.to_string(),
