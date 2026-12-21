@@ -67,6 +67,8 @@ pub struct PriceView {
     /// 인게임 시세의 시간 이동: (거래가 있던 시간대를 최근부터 센 번호 — 0이 가장 최근, 더 이전 거래가 있는가).
     /// poe.ninja 시세는 None
     pub nav: Option<(usize, bool)>,
+    /// 올려놓은 묶음의 개수 — 왼쪽 위 그림에 창고처럼 적는다
+    pub count: Option<u32>,
 }
 
 struct Wanted {
@@ -390,6 +392,7 @@ impl Engine {
 
     /// 인게임 집계 → poe.ninja 순으로 시세가 있으면 그 답. back > 0(지난 시간대)은 인게임만
     fn price_answer(&self, name: &str, stack: Option<u32>, p: &Prices, back: usize) -> Option<Answer> {
+        let stack_n = stack.filter(|n| *n > 1); // 1개면 창고처럼 안 적는다
         let item = p.defs.static_of(name).map(|s| s.id.clone());
         if let Some(r) = p.ingame_rate_at(name, back) {
             let mut lines =
@@ -400,11 +403,17 @@ impl Engine {
             let money = Money { amount: group(r.value), cur: crate::exchange::pivot_id(p.game).to_string(), name: String::new() };
             let info = vec![("체결".to_string(), InfoVal::TextMoney(traded, money))];
             let criteria = if r.via_other { vec!["다른 화폐 경유 환산".to_string()] } else { vec![] };
-            let rows = price_rows(p, name, item.as_deref(), r.avg, r.is_pivot);
+            // 설정 price_main_currency: 가격 줄을 가장 많이 거래된 기본 화폐로 (그 짝의 실제 평균값, 환산 없이) — 카오스 환산도 없다.
+            // 끄면 기준 화폐 + 카오스 환산
+            let main = self.search_cfg().main_currency;
+            let rows = match r.pair.filter(|_| main) {
+                Some((id, a)) => price_rows_to(p, name, item.as_deref(), a, id, id),
+                None => price_rows(p, name, item.as_deref(), r.avg, r.is_pivot),
+            };
             let chaos = chaos_rate(p, Some(r.ago_hours));
             let stack = stack_value(p, item.as_deref(), stack, r.avg, r.is_pivot, chaos);
-            let row_alt = chaos_alt(p, item.as_deref(), r.avg, r.is_pivot, chaos);
-            let view = PriceView { item, rows, info, stack, row_alt, nav: Some((back, r.older)) };
+            let row_alt = if main { None } else { chaos_alt(p, item.as_deref(), r.avg, r.is_pivot, chaos) };
+            let view = PriceView { item, rows, info, stack, row_alt, nav: Some((back, r.older)), count: stack_n };
             return Some(Answer::Price { title: name.to_string(), status: "인게임 교환소", lines, criteria, view });
         }
         if back > 0 {
@@ -423,7 +432,7 @@ impl Engine {
             let chaos = chaos_rate(p, None);
             let stack = stack_value(p, item.as_deref(), stack, r.price, r.is_pivot, chaos);
             let row_alt = chaos_alt(p, item.as_deref(), r.price, r.is_pivot, chaos);
-            let view = PriceView { item, rows, info, stack, row_alt, nav: None };
+            let view = PriceView { item, rows, info, stack, row_alt, nav: None, count: stack_n };
             return Some(Answer::Price { title: name.to_string(), status: "교환 시세(집계)", lines, criteria: vec![], view });
         }
         None
@@ -547,6 +556,7 @@ pub fn search_config(cfg: &Config) -> SearchConfig {
         rank: cfg.bool("rank_by_ingame_rate"),
         price_pool: num("price_pool", 10),
         global_site: cfg.str("browser_site") == "global",
+        main_currency: cfg.bool("price_main_currency"),
     }
 }
 
@@ -629,6 +639,11 @@ fn target(p: &Prices, price: f64, is_pivot: bool) -> (&'static str, &'static str
 /// 기준 화폐 자체는 신성으로: '180.35× 카오스 오브 = 1× 신성한 오브'
 fn price_rows(p: &Prices, name: &str, item: Option<&str>, price: f64, is_pivot: bool) -> Vec<(Money, Money)> {
     let (tid, tshort, per) = target(p, price, is_pivot);
+    price_rows_to(p, name, item, per, tid, tshort)
+}
+
+/// price_rows의 몸통: 1개 = per× tid (tshort는 정의에 없을 때의 이름)
+fn price_rows_to(p: &Prices, name: &str, item: Option<&str>, per: f64, tid: &str, tshort: &str) -> Vec<(Money, Money)> {
     let to = |amount: String| Money { amount, cur: tid.to_string(), name: full_name(p, tid, tshort) };
     let me = |amount: String| Money { amount, cur: item.unwrap_or_default().to_string(), name: name.to_string() };
     if per > 0.0 && per < 1.0 {

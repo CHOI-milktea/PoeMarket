@@ -3107,6 +3107,8 @@ pub struct SearchConfig {
     /// 「브라우저에서 열기」를 국제 거래소로 (설정 browser_site = "global") — 카카오 계정이 없는 스팀 사용자.
     /// 검색 자체는 늘 카카오 거래소 API로 한다 (로그인 없이 되고 매물이 같다)
     pub global_site: bool,
+    /// 화폐 시세 줄을 그 시간 가장 많이 거래된 기본 화폐로 (설정 price_main_currency)
+    pub main_currency: bool,
 }
 
 /// 고른 옵션으로 검색 → 결과.

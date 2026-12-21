@@ -314,6 +314,9 @@ pub struct IngameRate {
     pub is_pivot: bool,  // 기준 화폐 자체 (신성 1개당 값으로 본다)
     /// 이보다 앞선 시간대에도 거래가 있다 (시세 창 [◀ 이전 시간])
     pub older: bool,
+    /// 가장 많이 거래된 기본 화폐 짝이 기준 화폐가 아니면 (그 화폐 id, 그 짝의 1개 평균값 — 환산 전).
+    /// 시세 창이 이 화폐로 보여 준다 (팔 때 무엇으로 팔지 바로 보이게, 2026-12-22 사용자 요청)
+    pub pair: Option<(&'static str, f64)>,
 }
 
 /// poe.ninja 집계 시세 (인게임 데이터가 없을 때의 대안)
@@ -549,7 +552,13 @@ impl Prices {
                     value += m.volume(o) as f64 * r;
                 }
             }
+            let pair = ["exalted", "chaos", "divine"]
+                .into_iter()
+                .find(|id| other != pivot && self.pivot_meta(id) == Some(other))
+                .filter(|_| !is_pivot && avg > 0.0)
+                .map(|id| (id, avg));
             found = Some(IngameRate {
+                pair,
                 avg: avg * rate(other)?,
                 volume: vol,
                 value,

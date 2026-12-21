@@ -361,6 +361,7 @@ pub(crate) fn settings_view(cfg: &Config, game: Option<Game>, list: Option<Vec<(
         league_note,
         mouse_button: if button.eq_ignore_ascii_case("mouse5") { "mouse5".into() } else { "mouse4".into() },
         search_on_press: cfg.bool("search_on_press"),
+        main_currency: sc.main_currency,
         button_label: mouse::button_label(&button).trim_start_matches("마우스 ").to_string(),
         search_status: sc.status,
         result_count: sc.result_count,
@@ -409,7 +410,7 @@ fn apply_settings(keys: &std::collections::BTreeSet<String>) {
         if let Some(n) = radio("copy_key_gap_ms").and_then(|v| v.parse::<u64>().ok()) {
             put("copy_key_gap_ms", serde_json::json!(n), format!("copy_key_gap_ms = {n}"));
         }
-        for name in ["search_on_press", "rank_by_ingame_rate", "exit_with_game", "startup_notification", "update_check"] {
+        for name in ["search_on_press", "price_main_currency", "rank_by_ingame_rate", "exit_with_game", "startup_notification", "update_check"] {
             let on = check(name);
             put(name, serde_json::json!(on), format!("{name} = {on}"));
         }

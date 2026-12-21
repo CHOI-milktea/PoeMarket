@@ -162,6 +162,8 @@ pub struct SettingsView {
     pub mouse_button: String,
     /// 조회 버튼을 누르는 순간 조회 (끄면 뗄 때)
     pub search_on_press: bool,
+    /// 화폐 시세 줄을 가장 많이 거래된 화폐로
+    pub main_currency: bool,
     pub button_label: String,
     pub search_status: String,
     pub result_count: usize,
@@ -221,6 +223,8 @@ pub struct Band {
     pub right: Vec<Vec<Seg>>,
     /// 마우스를 올리면 정보 창을 띄울 매물 번호 (Overlay::details)
     pub hover: Option<usize>,
+    /// 둘째 줄 (왼쪽 조각, 오른쪽 끝 조각) — 시세 창 맨 밑 '리그 / 인게임 교환소 …… 체결 / 규모'
+    pub sub: Option<(Vec<Seg>, Vec<Seg>)>,
 }
 
 /// 배치된 조각: x는 왼쪽 끝 (from_right면 내용 오른쪽 끝에서 조각 왼쪽까지의 거리)
@@ -303,7 +307,9 @@ pub enum Line {
     Banded,
     /// 그림 + 제목 + 작은 줄 (시세 창 머리)
     /// right: 오른쪽 위 두 줄 (작은 글, 조각들) — 묶음 값
-    IconTitle { icon: Option<std::sync::Arc<crate::icons::IconRef>>, title: String, color: COLORREF, sub: String, right: Option<(String, Vec<Seg>)> },
+    /// badge: 그림 왼쪽 위에 창고처럼 적는 개수
+    /// below: 둘째 줄 오른쪽 끝 조각들 (시세 창의 묶음 값 '전체 43.2× [그림]')
+    IconTitle { icon: Option<std::sync::Arc<crate::icons::IconRef>>, badge: Option<String>, title: String, color: COLORREF, sub: String, right: Option<(String, Vec<Seg>)>, below: Option<Vec<Seg>> },
     /// 오른쪽 끝에 붙는 조각들 한 줄. title이 있으면 왼쪽에 제목 (옵션 창 머리 '창백한 군주의 요구 …… poe.ninja 15.24× [그림]'),
     /// 없으면 조각만 (무기 고유: DPS 줄 밑에)
     RightSegs { title: Option<(String, COLORREF)>, segs: Vec<Seg> },
@@ -431,10 +437,11 @@ fn smooth_lines(dc: HDC, pts: &[(f32, f32)], color: COLORREF, width: f32) {
 fn money_segs(game: crate::watcher::Game, amount: &str, cur: &str, name: &str) -> Vec<Seg> {
     let mut v = vec![Seg::Text(format!("{amount}×"), Font::Strong, PRICE)];
     match crate::icons::get(game, cur) {
-        Some(ic) => v.extend([Seg::Gap(3.0), Seg::Icon(ic, Font::Body, 1.35), Seg::Gap(3.0)]),
-        None => v.push(Seg::Gap(4.0)),
+        Some(ic) => v.extend([Seg::Gap(3.0), Seg::Icon(ic, Font::Body, 1.35)]),
+        None => v.push(Seg::Gap(1.0)),
     }
     if !name.is_empty() {
+        v.push(Seg::Gap(3.0)); // 그림 없으면 수와 이름 사이 4
         v.push(Seg::Text(name.to_string(), Font::Body, FG));
     }
     v
@@ -1085,15 +1092,45 @@ impl Overlay {
                         }
                     };
                     // 오른쪽 칸 너비 (같은 묶음의 띠끼리 맞춘다)
-                    let ncols = bands.iter().map(|b| b.right.len()).max().unwrap_or(0);
+                    let ncols = bands.iter().filter(|b| b.sub.is_none()).map(|b| b.right.len()).max().unwrap_or(0);
                     let mut col_w = vec![0; ncols];
-                    for b in bands {
+                    for b in bands.iter().filter(|b| b.sub.is_none()) {
                         for (i, col) in b.right.iter().enumerate() {
                             col_w[i] = col_w[i].max(col.iter().map(|sg| size(sg).0).sum::<i32>());
                         }
                     }
                     let right_w: i32 = col_w.iter().sum::<i32>() + gap_col * (ncols.max(1) as i32 - 1);
                     for (bi, b) in bands.iter().enumerate() {
+                        // 두 줄 띠: 바탕 띠 하나 위에 (왼쪽 …… 오른쪽 끝) 줄 둘을 바탕 없이 얹는다
+                        if let Some((sub_l, sub_r)) = &b.sub {
+                            let pad = p(5.0);
+                            let mut lines = Vec::new();
+                            let mut ly = y + pad;
+                            for (l, r) in [(&b.after, b.right.first().cloned().unwrap_or_default()), (sub_l, sub_r.clone())] {
+                                let mut segs = Vec::new();
+                                let mut x = x0;
+                                for sg in l {
+                                    let (w, h) = size(sg);
+                                    segs.push(Placed { seg: sg.clone(), x, w, h, from_right: false, prep: prep_of(sg, h) });
+                                    x += w;
+                                }
+                                let mut off = 0;
+                                for sg in r.iter().rev() {
+                                    let (w, h) = size(sg);
+                                    off += w;
+                                    segs.push(Placed { seg: sg.clone(), x: off, w, h, from_right: true, prep: prep_of(sg, h) });
+                                }
+                                let lh = segs.iter().map(|s| s.h).max().unwrap_or(0);
+                                max_r = max_r.max(x + if off > 0 { p(16.0) + off } else { 0 });
+                                lines.push(Item { kind: Kind::Band { even: false, box_lr: None, box_h: 0, segs, plain: true, box_if: None }, rect: rect(1, ly, 1, ly + lh) });
+                                ly += lh;
+                            }
+                            let band_h = ly + pad - y;
+                            items.push(Item { kind: Kind::Band { even: bi % 2 == 0, box_lr: None, box_h: 0, segs: Vec::new(), plain: false, box_if: None }, rect: rect(1, y, 1, y + band_h) });
+                            items.extend(lines);
+                            y += band_h;
+                            continue;
+                        }
                         let mut segs = Vec::new();
                         let mut x = x0;
                         let mut box_lr = None;
@@ -1171,20 +1208,32 @@ impl Overlay {
                     max_r = max_r.max(pad_x + 1 + tw + if tw > 0 { p(24.0) } else { 0 } + off);
                     y += row;
                 }
-                Line::IconTitle { icon, title, color, sub, right } => {
+                Line::IconTitle { icon, badge, title, color, sub, right, below } => {
                     let x0 = pad_x + 1;
                     let (tw, th) = self.measure(dc, title, Font::Title, None);
-                    let (sw, sh) = self.measure(dc, sub, Font::Sm, None);
+                    let sw = self.measure(dc, sub, Font::Sm, None).0;
+                    let sh = self.measure(dc, "가", Font::Sm, None).1; // 부제가 비어도 그림 크기는 같게
                     let ipx = th + sh;
                     let tx = if icon.is_some() { x0 + ipx + p(8.0) } else { x0 };
-                    if let Some(p) = icon.as_ref().and_then(|ic| crate::icons::prepared(ic, ipx)) {
-                        items.push(Item { kind: Kind::Icon(p), rect: rect(x0, y, x0 + ipx, y + ipx) });
+                    if let Some(prep) = icon.as_ref().and_then(|ic| crate::icons::prepared(ic, ipx)) {
+                        items.push(Item { kind: Kind::Icon(prep), rect: rect(x0, y, x0 + ipx, y + ipx) });
+                        // 개수: 그림 왼쪽 위에 흰 글씨 + 검은 테두리 (게임 창고처럼)
+                        if let Some(b) = badge {
+                            let (bw, bh) = self.measure(dc, b, Font::Sm, None);
+                            let (bx, by) = (x0 + p(1.0), y - p(1.0));
+                            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)] {
+                                let r = rect(bx + dx, by + dy, bx + dx + bw, by + dy + bh);
+                                items.push(Item { kind: Kind::Text { text: b.clone(), font: Font::Sm, color: rgb(0x000000), wrap: false }, rect: r });
+                            }
+                            items.push(Item { kind: Kind::Text { text: b.clone(), font: Font::Sm, color: rgb(0xffffff), wrap: false }, rect: rect(bx, by, bx + bw, by + bh) });
+                        }
                     }
                     items.push(Item { kind: Kind::Text { text: title.clone(), font: Font::Title, color: *color, wrap: false }, rect: rect(tx, y, tx + tw, y + th) });
                     items.push(Item { kind: Kind::Text { text: sub.clone(), font: Font::Sm, color: DIM, wrap: false }, rect: rect(tx, y + th, tx + sw, y + th + sh) });
                     let mut left_end = tx + tw.max(sw);
                     if let Some((label, segs)) = right {
-                        // 오른쪽 끝에 한 줄 '×40 = 1.69× [그림]' (가격 줄 '1× … = …'과 같은 표기·색 — 개수·값은 금색 굵게), 제목·부제 높이의 가운데.
+                        // 오른쪽 끝에 한 줄 '×40 = 1.69× [그림]' (가격 줄 '1× … = …'과 같은 표기·색 — 개수·값은 금색 굵게), 제목 줄 높이의 가운데.
+                        // 부제(리그 · 인게임 교환소)는 그 밑까지 뻗을 수 있다 → 창 폭은 '제목 + 묶음 값'과 부제 중 긴 쪽
                         // 띠(배경 없음)로 놓으면 창 너비가 정해진 뒤 오른쪽 끝에 붙는다
                         // 이름표가 비면 segs만 (결과 창의 'poe.ninja 15.2× [그림]')
                         let head = if label.is_empty() {
@@ -1209,9 +1258,30 @@ impl Overlay {
                             vh = vh.max(h);
                             placed.push(Placed { seg: sg.clone(), x: off, w, h, from_right: true, prep: prep_of(sg, h) });
                         }
-                        let vy = y + (ipx - vh).max(0) / 2;
+                        let vy = y + (th - vh).max(0) / 2;
                         items.push(Item { kind: Kind::Band { even: false, box_lr: None, box_h: 0, segs: placed, plain: true, box_if: None }, rect: rect(1, vy, 1, vy + vh) });
-                        left_end += p(24.0) + off;
+                        left_end = left_end.max(tx + tw + p(24.0) + off);
+                    }
+                    if let Some(segs) = below {
+                        // 둘째 줄(부제 자리) 오른쪽 끝, 그림 아래 끝에 맞춘다
+                        let mut placed = Vec::new();
+                        let (mut off, mut vh) = (0, 0);
+                        for sg in segs.iter().rev() {
+                            let (w, h) = match sg {
+                                Seg::Text(t, f, _) => self.measure(dc, t, *f, None),
+                                Seg::Icon(_, f, k) => {
+                                    let h = (self.measure(dc, "가", *f, None).1 as f32 * k).round() as i32;
+                                    (h, h)
+                                }
+                                Seg::Gap(g) => (p(*g as f64), 0),
+                            };
+                            off += w;
+                            vh = vh.max(h);
+                            placed.push(Placed { seg: sg.clone(), x: off, w, h, from_right: true, prep: prep_of(sg, h) });
+                        }
+                        let vy = y + th + (sh - vh) / 2;
+                        items.push(Item { kind: Kind::Band { even: false, box_lr: None, box_h: 0, segs: placed, plain: true, box_if: None }, rect: rect(1, vy, 1, vy + vh) });
+                        left_end = left_end.max(tx + sw + if sw > 0 { p(24.0) } else { 0 } + off);
                     }
                     max_r = max_r.max(left_end);
                     y += ipx;
@@ -1712,15 +1782,22 @@ impl Overlay {
     ) -> Vec<Line> {
         use crate::engine::InfoVal;
         let icon = view.item.as_deref().and_then(|id| crate::icons::get(game, id));
-        // 오른쪽 위: 올려놓은 묶음의 값 '×40 = 43.2× [그림]'
-        let right = view.stack.as_ref().map(|(n, m)| (n.clone(), small_or_big(game, m)));
-        let mut c = vec![Line::IconTitle { icon, title: title.into(), color: self.title_color, sub: format!("{league} · {status}"), right }];
+        // 제목 밑 오른쪽: 올려놓은 묶음의 값 '전체 43.2× [그림]' (개수는 왼쪽 위 그림에)
+        let below = view.stack.as_ref().map(|(_, m)| {
+            let mut segs = vec![Seg::Text("전체".into(), Font::Sm, DIM), Seg::Gap(6.0)];
+            segs.extend(small_or_big(game, m));
+            segs
+        });
+        let badge = view.count.map(|n| n.to_string());
+        let mut c = vec![Line::IconTitle { icon, badge, title: title.into(), color: self.title_color, sub: status.into(), right: None, below }];
         for l in criteria {
             c.push(Line::Wrapped(format!("· {l}"), Font::Sm, CRITERIA));
         }
         let mut bands = Vec::new();
         for (i, (left, m)) in view.rows.iter().enumerate() {
-            let mut boxed = money_segs(game, &left.amount, &left.cur, &left.name);
+            // 왼쪽은 늘 조회한 그 물건 — 이름은 제목에 있으니 그림이 있으면 빼고 '1× [그림] = N× [그림] 엑잘티드 오브' (창 폭)
+            let left_name = if crate::icons::get(game, &left.cur).is_some() { "" } else { left.name.as_str() };
+            let mut boxed = money_segs(game, &left.amount, &left.cur, left_name);
             boxed.extend([Seg::Gap(5.0), Seg::Text("=".into(), Font::Body, FG), Seg::Gap(5.0)]);
             boxed.extend(money_segs(game, &m.amount, &m.cur, &m.name));
             // 첫 줄 옆: 카오스 환산 (매물 목록의 '≈ 6.3× [그림]'과 같은 모양)
@@ -1730,16 +1807,30 @@ impl Overlay {
             };
             bands.push(Band { boxed, after, ..Default::default() });
         }
-        for (k, v) in &view.info {
+        // 맨 밑 두 줄 띠 (참고용이라 회색 — 시세 줄에 눈이 가게): '리그 …… 1시간 전' / '…… 1,240개 체결 · 17,980× [그림]'.
+        // 정보가 더 있으면 그 밑에 한 줄씩
+        let dim = |t: &str| vec![Seg::Text(t.to_string(), Font::Sm, DIM)];
+        let (when, line2) = match view.info.first() {
+            Some((k, InfoVal::Money(m))) => (Vec::new(), [dim(&format!("{k} ")), small_money(game, &m.amount, &m.cur, FG)].concat()),
+            Some((k, InfoVal::TextMoney(t, m))) => {
+                // t = '1시간 전 · 1,240개'
+                let (ago, n) = t.split_once(" · ").unwrap_or(("", t));
+                let ago = if ago.is_empty() { Vec::new() } else { dim(ago) };
+                (ago, [dim(&format!("{n} {k} · ")), small_money(game, &m.amount, &m.cur, DIM)].concat())
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        bands.push(Band { after: dim(league), right: vec![when], sub: (!line2.is_empty()).then(|| (Vec::new(), line2)), ..Default::default() });
+        for (k, v) in view.info.iter().skip(1) {
             let val = match v {
                 InfoVal::Money(m) => small_money(game, &m.amount, &m.cur, FG),
                 InfoVal::TextMoney(t, m) => {
-                    let mut v = vec![Seg::Text(format!("{t} · "), Font::Sm, FG)];
-                    v.extend(small_money(game, &m.amount, &m.cur, FG));
+                    let mut v = dim(&format!("{t} · "));
+                    v.extend(small_money(game, &m.amount, &m.cur, DIM));
                     v
                 }
             };
-            bands.push(Band { after: vec![Seg::Text(k.clone(), Font::Sm, DIM)], right: vec![val], ..Default::default() });
+            bands.push(Band { after: dim(k), right: vec![val], ..Default::default() });
         }
         c.push(Line::Bands(bands));
         // 인게임 시세: 거래가 있던 시간대를 한 칸씩 (거래 없는 시간은 건너뛴다). 끝이면 흐리게
@@ -1757,7 +1848,7 @@ impl Overlay {
         let sub = format!("{} · {} 매물 {}개", r.league, r.status_text, r.total);
         let mut c = match &r.ninja {
             // 고유: 제목 줄 오른쪽 끝에 poe.ninja 시세 (화폐 시세 창의 묶음 값 자리와 같은 모양)
-            Some(m) => vec![Line::IconTitle { icon: None, title: r.label.clone(), color: self.title_color, sub, right: Some((String::new(), ninja_segs(r.game, m))) }],
+            Some(m) => vec![Line::IconTitle { icon: None, badge: None, title: r.label.clone(), color: self.title_color, sub, right: Some((String::new(), ninja_segs(r.game, m))), below: None }],
             None => vec![Line::Text(r.label.clone(), Font::Title, self.title_color), Line::Text(sub, Font::Sm, DIM)],
         };
         for l in &r.criteria {
@@ -1795,6 +1886,7 @@ impl Overlay {
                         after: l.conv().map(|(t, c)| small_money(r.game, &format!("≈ {t}"), c, DIM)).unwrap_or_default(),
                         right: vec![vec![Seg::Text(when, Font::Sm, DIM)]],
                         hover: l.detail.is_some().then_some(i),
+                        sub: None,
                     }
                 })
                 .collect();
@@ -1939,6 +2031,9 @@ impl Overlay {
         section(&mut c, "조회 버튼");
         c.push(radio("mouse_button", &v.mouse_button, &pairs(&[("mouse4", "뒤로 버튼"), ("mouse5", "앞으로 버튼")])));
         c.push(check("search_on_press", "누를 때 바로 조회", v.search_on_press));
+
+        section(&mut c, "화폐 시세");
+        c.push(check("price_main_currency", "가장 많이 거래된 화폐로 시세 보기", v.main_currency));
 
         section(&mut c, "장비 검색");
         c.push(radio(
@@ -2754,6 +2849,7 @@ mod render_test {
                         stack: None,
                         row_alt: None,
                         nav: None,
+                        count: None,
                     },
                 ),
                 (
@@ -2769,6 +2865,7 @@ mod render_test {
                         stack: None,
                         row_alt: None,
                         nav: None,
+                        count: None,
                     },
                 ),
                 (
@@ -2783,6 +2880,7 @@ mod render_test {
                         stack: None,
                         row_alt: None,
                         nav: None,
+                        count: None,
                     },
                 ),
             ];
@@ -2831,6 +2929,7 @@ mod render_test {
                     stack: Some(("×400".into(), money("2.40", "divine", ""))),
                     row_alt: None,
                     nav: Some((0, true)),
+                    count: None,
                 },
             ),
             (
@@ -2844,6 +2943,7 @@ mod render_test {
                     stack: Some(("×40".into(), chaos("4.60"))),
                     row_alt: None,
                     nav: Some((3, false)),
+                    count: None,
                 },
             ),
             (
@@ -2855,6 +2955,7 @@ mod render_test {
                     stack: Some(("×1,523".into(), money("8.44", "divine", ""))),
                     row_alt: None,
                     nav: Some((2, true)),
+                    count: None,
                 },
             ),
         ];
@@ -2896,7 +2997,7 @@ mod render_test {
     /// - 캐시: CACHE_DIR (없으면 dist/PoeMarket의 *.json을 임시 폴더로 복사해서 — 실제 앱 데이터는 건드리지 않는다)
     /// - 그림: ICONS_DIR (없으면 dist/PoeMarket/icons, 읽기만)
     /// - '지금': 게임마다 그 캐시의 마지막 집계 시각 + 1.5시간 (캐시가 지난 것이어도 시세가 나오게)
-    /// - 리그: 캐시의 마지막 집계 리그. SCALES=0.7,1.0,2.0 (기본), UI_ITEMS=폴더 (poe1_*.txt / poe2_*.txt 아이템 문구 더하기)
+    /// - 리그: 캐시의 마지막 집계 리그. SCALES=0.7,1.0,2.0 (기본), UI_ITEMS=폴더 (poe1_*.txt / poe2_*.txt 아이템 문구 더하기), UI_CFG_ON=키,키 (그 설정을 켜고)
     /// 파일: ui_{poe1|poe2}_{이름}_{배율}.bmp (장비는 옵션을 다 고른 ..._{이름}_checked_{배율}.bmp와
     /// 검색 결과 ..._{이름}_result_{배율}.bmp도), 매물은 아래 LISTINGS
     #[test]
@@ -2993,7 +3094,12 @@ mod render_test {
             }
             None
         });
-        let eng = crate::engine::Engine::with_http(&crate::config::Config::load(), cache.clone(), Some(crate::net::Http::replay(replay)));
+        // UI_CFG_ON=키,키: 그 설정을 켜고 찍는다 (파일엔 쓰지 않는다)
+        let mut cfg = crate::config::Config::load();
+        for k in std::env::var("UI_CFG_ON").unwrap_or_default().split(',').filter(|k| !k.is_empty()) {
+            cfg = cfg.with(k, serde_json::Value::Bool(true));
+        }
+        let eng = crate::engine::Engine::with_http(&cfg, cache.clone(), Some(crate::net::Http::replay(replay)));
         let _ = crate::ENGINE.set(eng.clone());
         // 배율마다 스레드 하나 + 자기 창 하나 (OVERLAY가 thread_local이라 창이 스레드마다 따로) — 동시에 띄워 동시에 찍는다.
         // 창이 겹치지 않게 배율 차례로 왼쪽부터 칸을 나눈다. 게임은 차례로 ('지금' 이동 NOW_SHIFT가 전역)
@@ -3200,6 +3306,7 @@ mod render_test {
             stack: Some(("×40".into(), money("43.36", "chaos", ""))),
             row_alt: None,
             nav: None,
+            count: None,
         };
         let listing = |amount: f64, cur: &str, name: &str, pivot: Option<f64>| Listing {
             amount,
@@ -3463,6 +3570,7 @@ mod render_test {
                 league_note: None,
                 mouse_button: "mouse4".into(),
                 search_on_press: false,
+                main_currency: false,
                 button_label: "뒤로 버튼".into(),
                 search_status: "securable".into(),
                 result_count: 10,

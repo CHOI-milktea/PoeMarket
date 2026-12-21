@@ -44,6 +44,8 @@ fn defaults() -> Map<String, Value> {
         "mouse_button": "mouse4",
         // 조회 버튼을 누르는 순간 조회 (끄면 뗄 때) — 설정 창 「누를 때 바로 조회」
         "search_on_press": false,
+        // 화폐 시세 줄을 그 시간 가장 많이 거래된 기본 화폐로 (끄면 기준 화폐 + 카오스 환산) — 설정 창 「가장 많이 거래된 화폐로 시세 보기」
+        "price_main_currency": false,
         "exit_with_game": false,
         "startup_notification": true,
         "update_check": true,
@@ -113,6 +115,13 @@ impl Config {
 
     /// 값을 바꾸고 바로 저장한다 (글자 크기, 리그). 들여쓰기 2칸, 한글 그대로.
     /// 못 읽은 파일이면 이번 실행 동안만 쓰고 저장하지 않는다 (사용자가 고치던 파일을 지키려고)
+    /// 시험용: 파일에 쓰지 않고 이번 값만 바꾼다
+    #[cfg(test)]
+    pub fn with(mut self, key: &str, value: Value) -> Config {
+        self.data.insert(key.to_string(), value);
+        self
+    }
+
     pub fn set(&mut self, key: &str, value: Value) {
         self.set_at(&path(), key, value);
     }
