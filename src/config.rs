@@ -42,6 +42,8 @@ fn path() -> std::path::PathBuf {
 fn defaults() -> Map<String, Value> {
     let v = json!({
         "mouse_button": "mouse4",
+        // 조회 버튼을 누르는 순간 조회 (끄면 뗄 때) — 설정 창 「누를 때 바로 조회」
+        "search_on_press": false,
         "exit_with_game": false,
         "startup_notification": true,
         "update_check": true,

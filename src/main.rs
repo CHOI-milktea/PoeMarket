@@ -360,6 +360,7 @@ pub(crate) fn settings_view(cfg: &Config, game: Option<Game>, list: Option<Vec<(
         league,
         league_note,
         mouse_button: if button.eq_ignore_ascii_case("mouse5") { "mouse5".into() } else { "mouse4".into() },
+        search_on_press: cfg.bool("search_on_press"),
         button_label: mouse::button_label(&button).trim_start_matches("마우스 ").to_string(),
         search_status: sc.status,
         result_count: sc.result_count,
@@ -408,11 +409,12 @@ fn apply_settings(keys: &std::collections::BTreeSet<String>) {
         if let Some(n) = radio("copy_key_gap_ms").and_then(|v| v.parse::<u64>().ok()) {
             put("copy_key_gap_ms", serde_json::json!(n), format!("copy_key_gap_ms = {n}"));
         }
-        for name in ["rank_by_ingame_rate", "exit_with_game", "startup_notification", "update_check"] {
+        for name in ["search_on_press", "rank_by_ingame_rate", "exit_with_game", "startup_notification", "update_check"] {
             let on = check(name);
             put(name, serde_json::json!(on), format!("{name} = {on}"));
         }
         mouse::set_button(&s.cfg.str("mouse_button"));
+        mouse::set_on_press(s.cfg.bool("search_on_press"));
         clip::set_nudge(s.cfg.bool("controller_copy"));
         clip::set_key_gap(s.cfg.f64("copy_key_gap_ms"));
         if let Some(e) = ENGINE.get() {
@@ -519,6 +521,9 @@ fn on_items() {
         match r {
             Lookup::Item(it, answer, pos) => {
                 log!("아이템: {}", item::summary(&it));
+                if overlay::with(|o| o.modal).unwrap_or(false) {
+                    continue; // 누를 때 조회 → 곧바로 휠 클릭으로 설정 창을 열었다: 설정 창을 덮지 않는다
+                }
                 SEQ.fetch_add(1, Ordering::AcqRel); // 새 조회 — 진행 중이던 검색 결과는 버린다
                 show_answer(it, answer, pos);
             }
@@ -765,6 +770,7 @@ fn main() {
     let _ = ENGINE.set(eng);
     let button = cfg.str("mouse_button");
     mouse::set_button(&button);
+    mouse::set_on_press(cfg.bool("search_on_press"));
     clip::set_nudge(cfg.bool("controller_copy"));
     clip::set_key_gap(cfg.f64("copy_key_gap_ms"));
 

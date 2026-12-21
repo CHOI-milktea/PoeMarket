@@ -1,6 +1,7 @@
 //! 마우스 조합: 조회 버튼 단독 / + 휠 / + 휠 클릭.
 //!
-//!   보조 버튼 단독      → WM_APP_SEARCH  (뗄 때, 조합으로 쓰이지 않았을 때만)
+//!   보조 버튼 단독      → WM_APP_SEARCH  (뗄 때, 조합으로 쓰이지 않았을 때만.
+//!                          '누를 때 바로 조회'면 누를 때 — 그 뒤 휠은 방금 뜬 창의 글자 크기, 휠 클릭은 설정 창)
 //!   보조 버튼 + 휠 굴림 → WM_APP_FONT    (wparam 1 = 위, 0 = 아래)
 //!   보조 버튼 + 휠 클릭 → WM_APP_LEAGUE
 //!
@@ -48,12 +49,18 @@ static TARGET: AtomicPtr<c_void> = AtomicPtr::new(null_mut()); // 결과를 보�
 static BUTTON: AtomicU32 = AtomicU32::new(XBUTTON1);
 static DOWN: AtomicBool = AtomicBool::new(false);
 static USED: AtomicBool = AtomicBool::new(false); // 이번 누름이 조합으로 쓰였는가
+static ON_PRESS: AtomicBool = AtomicBool::new(false); // 누를 때 바로 조회 (끄면 뗄 때)
 /// 받은 마우스 입력 수 (시험에서 입력이 실제로 들어오는지 본다)
 static EVENTS: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_button(name: &str) {
     let b = if name.eq_ignore_ascii_case("mouse5") { XBUTTON2 } else { XBUTTON1 };
     BUTTON.store(b, Ordering::Relaxed);
+}
+
+/// 조회를 누를 때 보낼지 (false면 뗄 때, 조합으로 쓰이지 않았을 때만)
+pub fn set_on_press(on: bool) {
+    ON_PRESS.store(on, Ordering::Relaxed);
 }
 
 pub fn button_label(name: &str) -> &'static str {
@@ -185,6 +192,9 @@ fn on_buttons(flags: u16, data: u16) {
     if flags & down_flag != 0 {
         DOWN.store(true, Ordering::Relaxed);
         USED.store(false, Ordering::Relaxed);
+        if ON_PRESS.load(Ordering::Relaxed) {
+            post(WM_APP_SEARCH, 0);
+        }
     }
     if DOWN.load(Ordering::Relaxed) {
         if flags & RI_MOUSE_WHEEL != 0 {
@@ -200,7 +210,7 @@ fn on_buttons(flags: u16, data: u16) {
         }
     }
     if flags & up_flag != 0 {
-        if DOWN.load(Ordering::Relaxed) && !USED.load(Ordering::Relaxed) {
+        if DOWN.load(Ordering::Relaxed) && !USED.load(Ordering::Relaxed) && !ON_PRESS.load(Ordering::Relaxed) {
             post(WM_APP_SEARCH, 0);
         }
         DOWN.store(false, Ordering::Relaxed);

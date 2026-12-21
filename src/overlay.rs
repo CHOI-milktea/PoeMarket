@@ -160,6 +160,8 @@ pub struct SettingsView {
     pub league: String,
     pub league_note: Option<String>,
     pub mouse_button: String,
+    /// 조회 버튼을 누르는 순간 조회 (끄면 뗄 때)
+    pub search_on_press: bool,
     pub button_label: String,
     pub search_status: String,
     pub result_count: usize,
@@ -1936,6 +1938,7 @@ impl Overlay {
 
         section(&mut c, "조회 버튼");
         c.push(radio("mouse_button", &v.mouse_button, &pairs(&[("mouse4", "뒤로 버튼"), ("mouse5", "앞으로 버튼")])));
+        c.push(check("search_on_press", "누를 때 바로 조회", v.search_on_press));
 
         section(&mut c, "장비 검색");
         c.push(radio(
@@ -3459,6 +3462,7 @@ mod render_test {
                 league: "Standard".into(),
                 league_note: None,
                 mouse_button: "mouse4".into(),
+                search_on_press: false,
                 button_label: "뒤로 버튼".into(),
                 search_status: "securable".into(),
                 result_count: 10,
