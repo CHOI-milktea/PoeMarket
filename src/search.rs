@@ -611,6 +611,12 @@ fn match_mods(
                 let mut found = combine_hits(calc, text);
                 if let Some(h) = found.as_mut() {
                     add_dup_alts(t, h);
+                    // 값 자리 없는 문장의 숫자는 문구의 일부 → 값 0(= 스탯만, fixed_filter)
+                    for (sid, value) in std::iter::once((&h.sid, &mut h.value)).chain(h.alts.iter_mut().map(|a| (&a.0, &mut a.2))) {
+                        if value.is_none() && fixed_wording(t, sd, &cand, sid) {
+                            *value = Some(0.0);
+                        }
+                    }
                 }
                 if let Some(h) = found {
                     if !seen.contains(&h.sid) {
@@ -1757,6 +1763,20 @@ fn mod_filter_as(text: &str, sid: &str, negated: bool, current: Option<bool>, ch
         return json!({"id": sid, "value": {"min": v}});
     }
     json!({"id": sid})
+}
+
+/// 게임 문장에 값 자리('#')가 없는 줄인가 — 그 줄의 숫자는 문구의 일부다 ('… 헌정품 무작위 변경 가능 횟수 2배'는
+/// 스탯 값 1인데 최소 2로 걸려 0개, 2026-12-22. 룬 '… 마나 총 2000 소모 후 시작 / 2초에 한 번씩만 발동'도 최소 2000).
+/// 거래소 문구에도 '#'이 없고, 그 스탯 번호의 문구 틀 항목에서 '#' 없는 문장에만 맞을 때 true.
+/// 거래소 문구에 '#'이 있으면 건드리지 않는다 (값 변환이 있는 문장 '1초마다 …'는 조건 값과 거래소 값이 달라
+/// lookup_calc가 따로 다룬다)
+fn fixed_wording(t: &StatTables, sd: Option<&StatDesc>, text: &str, sid: &str) -> bool {
+    let line = strip_ranges(text);
+    let trade_has_value = t.text_of.get(sid).is_none_or(|x| x.contains('#'));
+    let num = stat_part(sid).strip_prefix("stat_").and_then(|x| x.split('|').next()?.parse::<u32>().ok());
+    let (Some(sd), Some(n), false) = (sd, num, trade_has_value || numbers(&line).is_empty()) else { return false };
+    let mine: Vec<bool> = sd.matches(&line).into_iter().filter(|&(d, _)| sd.desc(d).6 == n).map(|(d, v)| sd.desc(d).0[v as usize].0.contains('#')).collect();
+    !mine.is_empty() && mine.iter().all(|has| !has)
 }
 
 /// 정해진 값으로 거는 조건: 양수면 그 이상, 음수면 그 이하 ('요구사항 없음' = -100 이하)
@@ -5017,16 +5037,17 @@ mod affix {
         // 거래소 사전의 스탯 id ('id|번호'는 번호 앞까지) — '거래소에 있는가'는 이것으로
         let trade_ids: std::collections::HashSet<&str> = defs.stats.values().flat_map(|s| s.text_of.keys()).map(|k| k.split('|').next().unwrap_or(k)).collect();
         let _ = std::fs::create_dir_all(out_dir.join("affix_items"));
-        let mut rep = String::new();
-        let mut summary = String::new();
-        for it_src in &items {
+        // 아이템마다 따로 점검한다 → 코어마다 나눠 돌리고 결과는 아이템 차례대로 잇는다 (2026-12-22)
+        let check = |it_src: &crate::client::mods_dump::AffixItem| -> (String, String) {
+            let mut rep = String::new();
+            let mut summary = String::new();
             std::fs::write(out_dir.join("affix_items").join(format!("{}.txt", it_src.label)), &it_src.text).unwrap();
             let _ = writeln!(rep, "\n===== {} (옵션 {}개, 못 붙임 {}개)", it_src.label, it_src.mods.len(), it_src.skipped.len());
             let it = match crate::item::parse_with(&it_src.text, game, &labels) {
                 Ok(i) => i,
                 Err(e) => {
                     let _ = writeln!(rep, "  파싱 실패: {e:?}");
-                    continue;
+                    return (rep, summary);
                 }
             };
             let (groups, _) = split_flags(&defs, &it, crate::statdesc::get(game).as_deref());
@@ -5133,6 +5154,29 @@ mod affix {
             for (id, e) in it_src.skipped.iter().filter(|s| !s.1.starts_with("문구 없음")).take(20) {
                 let _ = writeln!(rep, "    {id}: {e}");
             }
+            (rep, summary)
+        };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut done: Vec<(usize, (String, String))> = std::thread::scope(|sc| {
+            let workers: Vec<_> = (0..std::thread::available_parallelism().map_or(4, |n| n.get()))
+                .map(|_| {
+                    sc.spawn(|| {
+                        let mut mine = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(it_src) = items.get(i) else { break mine };
+                            mine.push((i, check(it_src)));
+                        }
+                    })
+                })
+                .collect();
+            workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+        });
+        done.sort_by_key(|d| d.0);
+        let (mut rep, mut summary) = (String::new(), String::new());
+        for (_, (r, s)) in done {
+            rep += &r;
+            summary += &s;
         }
         let file = out_dir.join("affix_poe2.txt");
         std::fs::write(&file, format!("{summary}\n{rep}")).unwrap();

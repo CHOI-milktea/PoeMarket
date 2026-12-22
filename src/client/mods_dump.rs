@@ -467,6 +467,11 @@ fn render_mod(
                 out.push(ch);
             }
         }
+        // 값 자리 없는 문장('… 무작위 변경 가능 횟수 2배' = 스탯 1)도 기준값을 스탯 값(표시 규칙을 거친 값)과 비교한다 —
+        // 문구 속 숫자를 값으로 읽는 것을 잡으려고 (전엔 '#' 자리만 봐서 놓쳤다, 2026-12-22)
+        if !line.0.contains('#') {
+            ranges_seen.extend(order.iter().map(|&s| (shown[s].1, shown[s].2)));
+        }
         lines.extend(out.split('\n').map(str::to_string));
         expect.push(d.6);
     }
@@ -655,6 +660,10 @@ pub(crate) fn affix_items(ggpk: &Path, game: Game, classes: &[&str], labels: &cr
     let mut out = Vec::new();
     // 고유 옵션 시험 아이템은 아이템 종류마다 하나 (같은 종류의 다른 태그 묶음엔 같은 고유 옵션이 다시 붙는다)
     let mut unique_done: HashSet<String> = HashSet::new();
+    // 고유 옵션은 종류마다 거의 같은 목록이 붙는다 (붙는 곳 전체를 붙이므로) — 문구 꼴이 같은 것은 (붙는 곳, 무기, 방어구)마다
+    // 처음 나온 종류에서만 시험한다. 종류마다 갈리는 것은 로컬·전역(무기·방어구 속성)뿐이라 그 셋으로 나눈다.
+    // 37종을 다 돌리면 고유만 종류마다 2,500–2,900개라 15분 걸리던 것 (2026-12-22). 최솟값판·최댓값판은 따로 센다
+    let mut unique_shapes: HashSet<(i32, bool, bool, bool, String)> = HashSet::new();
     for ((cid, tags_of), row) in groups {
         let base_name = bases.string(row, name_col).unwrap_or_default();
         // 베이스의 옵션 붙는 곳 (BaseItemTypes 120: 장비 1, 경로석 6, 주얼 11, 서판 36 — 2026-12-12 표 확인)
@@ -908,7 +917,6 @@ pub(crate) fn affix_items(ggpk: &Path, game: Game, classes: &[&str], labels: &cr
             let is_armour = def.iter().any(|&v| v > 0) || block_of.contains_key(&key);
             let defence_local = |n: &str| ["armour", "evasion", "energy_shield", "physical_damage_reduction", "block"].iter().any(|w| n.contains(w));
             let (mut body, mut list, mut skipped) = (String::new(), Vec::new(), Vec::new());
-            let mut shapes: HashSet<String> = HashSet::new();
             // 고유 옵션은 저절로 붙는 옵션이 아니라 붙는 태그 검사(spawns)를 하지 않는다
             let uniques = (0..mods.rows)
                 .filter(|&m| mods.i32(m, col::DOMAIN) == dom && mods.i32(m, col::GEN) == 3)
@@ -925,7 +933,7 @@ pub(crate) fn affix_items(ggpk: &Path, game: Game, classes: &[&str], labels: &cr
                 match render_mod(&st, &descs, &by_stat, pick_max, lookup) {
                     Ok((lines, expect, range)) if !lines.is_empty() => {
                         let shape: String = lines.join("\n").chars().filter(|c| !c.is_ascii_digit()).collect();
-                        if !shapes.insert(shape) {
+                        if !unique_shapes.insert((dom, is_weapon, is_armour, pick_max, shape)) {
                             continue;
                         }
                         body += &format!("{{ 고유 속성 부여 }}\n{}\n", lines.join("\n"));
