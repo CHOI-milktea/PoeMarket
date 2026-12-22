@@ -253,14 +253,23 @@ pub(crate) struct AffixMod {
     pub lines: Vec<String>,
     /// 쓴 문구 틀 항목들의 거래소 번호 (스탯 이름으로 계산 — 정답)
     pub expect: Vec<u32>,
-    /// 스탯 하나·숫자 하나인 줄의 표시 범위 (값 검사용)
-    pub range: Option<(f64, f64)>,
+    /// 값 검사용 정답
+    pub range: Truth,
     /// '접두'·'접미'와 묶음 이름 (붙는 옵션 목록 요약용)
     pub kind: &'static str,
     pub family: String,
     /// 거래소 구역 (explicit · enchant · rune)과 앱 검색 화면의 선택 키 ('mod:3', 'emod:0', 룬 줄마다 'tmod:5' …)
     pub section: &'static str,
     pub sel: Vec<String>,
+}
+
+/// 옵션 값의 정답
+pub(crate) struct Truth {
+    /// 스탯 하나·숫자 하나인 줄의 표시 범위
+    pub one: Option<(f64, f64)>,
+    /// 거래소 번호마다 이 아이템의 값: 숫자 하나면 그 값, 'A~B'면 두 수의 평균 (거래소가 갖는 값).
+    /// 숫자가 여럿인데 짝이 아니거나 이름으로 바뀌는 문장은 정답을 몰라 None (2026-12-22)
+    pub own: Vec<(u32, Option<f64>)>,
 }
 
 /// 시험 아이템 하나: 이름표, 고급 복사 문구, 붙인 옵션들 (차례대로), 못 붙인 옵션 (Id, 까닭)
@@ -373,10 +382,11 @@ fn render_mod(
     by_stat: &HashMap<&str, Vec<usize>>,
     pick_max: bool,
     lookup: &dyn Fn(u32, Option<i64>) -> Option<String>,
-) -> Result<(Vec<String>, Vec<u32>, Option<(f64, f64)>), String> {
+) -> Result<(Vec<String>, Vec<u32>, Truth), String> {
     let mut lines = Vec::new();
     let mut expect = Vec::new();
     let mut ranges_seen: Vec<(f64, f64)> = Vec::new();
+    let mut own = Vec::new();
     let mut used = vec![false; st.len()];
     for i in 0..st.len() {
         if used[i] {
@@ -474,9 +484,16 @@ fn render_mod(
         }
         lines.extend(out.split('\n').map(str::to_string));
         expect.push(d.6);
+        let nums: Vec<f64> = order.iter().map(|&s| shown[s].0).collect();
+        own.push((d.6, match nums[..] {
+            [x] => Some(x),
+            [a, b] if line.0.contains("#~#") || line.0.contains("#%~#") => Some((a + b) / 2.0),
+            _ => None,
+        // 스탯이 여럿인 항목의 '#' 없는 문장('물리 피해 없음')은 어느 스탯의 값인지 몰라 정답이 없다
+        }.filter(|_| named.is_none() && (names.len() == 1 || line.0.contains('#')))));
     }
     let range = (st.len() == 1 && ranges_seen.len() == 1).then(|| ranges_seen[0]);
-    Ok((lines, expect, range))
+    Ok((lines, expect, Truth { one: range, own }))
 }
 
 /// 베이스마다 붙을 수 있는 접두·접미 옵션(붙는 곳 '아이템')을 다 붙인 시험 아이템 — 최솟값판·최댓값판.

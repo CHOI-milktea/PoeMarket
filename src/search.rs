@@ -613,8 +613,8 @@ fn match_mods(
                     add_dup_alts(t, h);
                     // 값 자리 없는 문장의 숫자는 문구의 일부 → 값 0(= 스탯만, fixed_filter)
                     for (sid, value) in std::iter::once((&h.sid, &mut h.value)).chain(h.alts.iter_mut().map(|a| (&a.0, &mut a.2))) {
-                        if value.is_none() && fixed_wording(t, sd, &cand, sid) {
-                            *value = Some(0.0);
+                        if value.is_none() {
+                            *value = if fixed_wording(t, sd, &cand, sid) { Some(0.0) } else { sentence_value(t, sd, &cand, sid) };
                         }
                     }
                 }
@@ -1651,6 +1651,28 @@ fn pair_numbers(stripped: &str) -> Option<(f64, f64)> {
     Some((a, b))
 }
 
+/// 숫자 둘로 된 피해 옵션의 기준값: 양쪽 범위 끝(top이면 최대값, 아니면 최소값)의 평균. 1 차이가 큰 쪽·범위가 안 적힌 쪽은 현재값 —
+/// '번개 피해 1~32(28-32)'처럼 한쪽만 적힌 줄을 그 범위의 최소값 28로 걸어 자기 자신도 빠졌다 (2026-12-22)
+fn pair_bound(text: &str, current: Option<bool>, top: bool) -> Option<f64> {
+    let (a, b) = pair_numbers(&strip_ranges(text))?;
+    let ends: Vec<f64> = tier_rolls(text)
+        .into_iter()
+        .map(|(cur, lo, hi)| match (use_now(current, lo, hi), top) {
+            (true, _) => cur,
+            (_, true) => lo.max(hi),
+            _ => lo,
+        })
+        .collect();
+    let first_ranged = numbers(text).first().is_some_and(|n| text[n.1..].trim_start().starts_with('('));
+    let (a, b) = match ends[..] {
+        [x, y, ..] => (x, y),
+        [x] if first_ranged => (x, b),
+        [y] => (a, y),
+        [] => (a, b),
+    };
+    Some(round2((a + b) / 2.0))
+}
+
 /// 옵션 한 줄 → 거래소 조건. 보통은 '같은 계층 이상'(롤 범위의 최소값)으로 건다.
 /// 1 차이가 큰 롤(`exact_tier`: '+6(5-6) 주문 스킬 레벨')은 현재값으로.
 /// current: None = 위 규칙대로, Some(true) = 현재값, Some(false) = 계층 최소값 (옵션 창에서 수를 눌러 고른 것).
@@ -1747,15 +1769,11 @@ fn mod_filter_as(text: &str, sid: &str, negated: bool, current: Option<bool>, ch
         return json!({"id": sid});
     }
     let tiers = tier_floors(text, current);
+    if let Some(v) = pair_bound(text, current, false) {
+        return json!({"id": sid, "value": {"min": v}});
+    }
     if tiers.len() == 1 {
         return json!({"id": sid, "value": {"min": tiers[0]}});
-    }
-    if let Some((a, b)) = pair {
-        // 같은 계층 이상 = 양쪽 범위 최소값의 평균 (1 차이가 큰 쪽은 현재값). 범위가 안 적혀 있으면 현재값의 평균.
-        let (a, b) = if tiers.len() == 2 { (tiers[0], tiers[1]) } else { (a, b) };
-        if tiers.len() == 2 || tiers.is_empty() {
-            return json!({"id": sid, "value": {"min": round2((a + b) / 2.0)}});
-        }
     }
     let nums = numbers(&stripped);
     if nums.len() == 1 && tiers.is_empty() {
@@ -1773,10 +1791,121 @@ fn mod_filter_as(text: &str, sid: &str, negated: bool, current: Option<bool>, ch
 fn fixed_wording(t: &StatTables, sd: Option<&StatDesc>, text: &str, sid: &str) -> bool {
     let line = strip_ranges(text);
     let trade_has_value = t.text_of.get(sid).is_none_or(|x| x.contains('#'));
-    let num = stat_part(sid).strip_prefix("stat_").and_then(|x| x.split('|').next()?.parse::<u32>().ok());
-    let (Some(sd), Some(n), false) = (sd, num, trade_has_value || numbers(&line).is_empty()) else { return false };
+    let (Some(sd), Some(n), false) = (sd, stat_number(sid), trade_has_value || numbers(&line).is_empty()) else { return false };
     let mine: Vec<bool> = sd.matches(&line).into_iter().filter(|&(d, _)| sd.desc(d).6 == n).map(|(d, v)| sd.desc(d).0[v as usize].0.contains('#')).collect();
     !mine.is_empty() && mine.iter().all(|has| !has)
+}
+
+/// 거래소 번호 'explicit.stat_123|4' → 123
+fn stat_number(sid: &str) -> Option<u32> {
+    stat_part(sid).strip_prefix("stat_")?.split('|').next()?.parse().ok()
+}
+
+/// 숫자가 적혀 있어도 그 숫자가 값이 아닌 문장의 거래소 값 — 문구 틀의 조건에서 ('적용 가능 저주 1개 감소'는 스탯 값 -1인데
+/// 줄의 1을 읽어 최소 1로 걸렸다, 2026-12-22). 거래소 문구엔 '#'이 있고 값 변환이 없는 스탯만, 후보 문장들의 값이 하나로 모일 때만
+fn sentence_value(t: &StatTables, sd: Option<&StatDesc>, text: &str, sid: &str) -> Option<f64> {
+    let line = strip_ranges(text);
+    let trade = loose_nums(t.text_of.get(sid).filter(|x| x.contains('#'))?);
+    let (sd, n) = (sd?, stat_number(sid)?);
+    if numbers(&line).is_empty() {
+        return None;
+    }
+    let mut vals = sd.matches(&line).into_iter().filter(|&(d, _)| sd.desc(d).6 == n).map(|(d, v)| {
+        let desc = sd.desc(d);
+        let me = &desc.0[v as usize];
+        // '추가 저주 1개 적용 가능'(값 자리 없음)도 느슨하게는 거래소 문구와 같다 → '#' 있는 문장만
+        let canon = desc.0.iter().find(|l| l.0.contains('#') && loose_nums(&l.0) == trade).or_else(|| desc.0.get(desc.1))?;
+        canon.3?;
+        me.2.filter(|_| !me.0.contains('#')).map(|x| if canon.1 { -x } else { x })
+    });
+    let first = vals.next()??;
+    vals.all(|v| v == Some(first)).then_some(first)
+}
+
+/// 숫자가 여럿인 줄에서 거래소 값에 해당하는 수만 (계층 범위까지): '50(40-60)% 확률로 … 1개 추가 획득' → '50(40-60)',
+/// '…의 6(6-8)%~10(10-12)%와 동일한 …' → '6(6-8)~10(10-12)'. 거래소 문구를, 안 맞으면(번역 차이) 게임 문장 틀을 줄에
+/// 겹쳐 '#' 자리의 수를 찾는다. 숫자가 하나거나 'A~B'뿐인 줄(지금 규칙으로 되는 것)과 못 겹치는 줄은 None
+/// (전에는 이런 줄을 값 없이 걸었다 — 전수 점검 143종, 2026-12-22)
+fn value_slot(t: Option<&StatTables>, sd: Option<&StatDesc>, text: &str, sid: &str) -> Option<String> {
+    let line = strip_ranges(text);
+    // 거래소 문구의 '-#'('… 부활 타이머 -#초')는 '-'가 문구라 값은 양수 — 숫자가 하나여도 겹쳐 본다
+    let minus_text = t.and_then(|t| t.text_of.get(sid)).is_some_and(|x| x.contains("-#") && !x.contains("#-#"));
+    if numbers(&line).len() < 2 && !minus_text || pair_numbers(&line).is_some() {
+        return None;
+    }
+    if let Some(s) = t.and_then(|t| t.text_of.get(sid)).and_then(|x| x.split('\n').find_map(|x| slot_in(x, text))) {
+        return Some(s);
+    }
+    let (sd, n) = (sd?, stat_number(sid)?);
+    sd.matches(&line).into_iter().filter(|&(d, _)| sd.desc(d).6 == n).find_map(|(d, v)| slot_in(&sd.desc(d).0[v as usize].0, text))
+}
+
+/// 문구 틀 하나를 줄에 겹쳐 '#' 자리의 수를 뽑는다. 빈칸·부호·방향 낱말(증가↔감소)은 달라도 되고, 틀에 적힌 수는 같아야 한다
+fn slot_in(template: &str, text: &str) -> Option<String> {
+    const HOLE: char = '\u{1}';
+    // 글자만 남긴 꼴과 숫자 자리들 ('#'은 None)
+    let shape = |s: &str| -> (String, Vec<Option<(usize, usize)>>) {
+        let nums = numbers(s);
+        let (mut out, mut holes, mut i) = (String::new(), Vec::new(), 0);
+        while let Some(ch) = s[i..].chars().next() {
+            if let Some(&n) = nums.iter().find(|n| n.0 == i) {
+                out.push(HOLE);
+                holes.push(Some(n));
+                i = n.1;
+                continue;
+            }
+            if ch == '#' {
+                out.push(HOLE);
+                holes.push(None);
+            } else if !(ch.is_whitespace() || ch == '+' || ch == '-' && s[i + 1..].starts_with('#')) {
+                out.push(ch);
+            }
+            i += ch.len_utf8();
+        }
+        (out.replace("감소", "증가").replace("감폭", "증폭"), holes)
+    };
+    let minus: Vec<bool> = {
+        // 틀의 수 자리마다 바로 앞이 '-'인가
+        let nums = numbers(template);
+        let mut at: Vec<(usize, bool)> = nums.iter().map(|n| (n.0, false)).collect();
+        at.extend(template.match_indices('#').map(|(i, _)| (i, template[..i].ends_with('-'))));
+        at.sort_unstable();
+        at.into_iter().map(|x| x.1).collect()
+    };
+    let line = strip_ranges(text);
+    let ((ts, th), (ls, lh)) = (shape(template), shape(&line));
+    if ts != ls || th.len() != lh.len() {
+        return None;
+    }
+    let num = |s: &str, (a, b): (usize, usize)| s[a..b].parse::<f64>().map(f64::abs).ok();
+    if th.iter().zip(&lh).any(|(t, l)| t.is_some_and(|t| l.is_none_or(|l| num(template, t) != num(&line, l)))) {
+        return None;
+    }
+    // 줄의 수마다 뒤에 붙은 계층 범위: 범위를 뗀 줄과 원문을 나란히 읽어 원문에서의 끝을 찾는다
+    let with_range = |k: usize| -> Option<String> {
+        let (a, b) = lh[k]?;
+        let (mut o, mut s) = (0, 0);
+        while s < b {
+            let (co, cs) = (text[o..].chars().next()?, line[s..].chars().next()?);
+            if co == cs {
+                o += co.len_utf8();
+                s += cs.len_utf8();
+            } else {
+                o += text[o..].find(')')? + 1;
+            }
+        }
+        let rest = &text[o..];
+        let range = rest.starts_with('(').then(|| &rest[..rest.find(')').map_or(0, |e| e + 1)]).filter(|r| strip_ranges(&format!("1{r}")) == "1").unwrap_or("");
+        // 틀이 '-#'이면 '-'는 문구다 ('0%-#% 중 무작위', '타이머 -#초')
+        let n = &line[a..b];
+        Some(format!("{}{range}", if minus[k] { n.trim_start_matches('-') } else { n }))
+    };
+    let slots: Vec<usize> = (0..th.len()).filter(|&k| th[k].is_none()).collect();
+    match slots[..] {
+        [k] => with_range(k),
+        [a, b] if ["#~#", "#%~#"].iter().any(|p| template.contains(p)) => Some(format!("{}~{}", with_range(a)?, with_range(b)?)),
+        _ => None,
+    }
 }
 
 /// 정해진 값으로 거는 조건: 양수면 그 이상, 음수면 그 이하 ('요구사항 없음' = -100 이하)
@@ -2113,16 +2242,16 @@ pub fn build_query_with(
                 // 숫자 없는 줄('항상 점화 유발')은 문구 틀이 정한 값으로 (그 외는 줄의 숫자로)
                 let filter_of = |sid: &str, negated: bool, value: Option<f64>| {
                     let choice = is_choice_id(defs, item.game, section, sid);
+                    // 숫자가 여럿인 줄은 거래소 문구의 '#' 자리에 온 수만
+                    let slot = value_slot(defs.stats.get(*section), sd, &text, sid).unwrap_or_else(|| text.clone());
                     let f = match value {
                         Some(v) if !choice => fixed_filter(sid, v),
-                        _ => mod_filter_as(&text, sid, negated, current, choice),
+                        _ => mod_filter_as(&slot, sid, negated, current, choice),
                     };
-                    if is_exact_stat(sid) { exact_value(f) } else { f }
-                };
-                // 사용자가 고른 방향 (옵션 창의 ↑↓–)
-                let with_dir = |mut f: Value| {
+                    let mut f = if is_exact_stat(sid) { exact_value(f) } else { f };
+                    // 사용자가 고른 방향 (옵션 창의 ↑↓–)
                     if let Some(d) = dir {
-                        apply_dir(&mut f, &text, d, current);
+                        apply_dir(&mut f, &slot, d, current);
                     }
                     f
                 };
@@ -2131,10 +2260,10 @@ pub fn build_query_with(
                 if only.as_ref().map_or(covered, |o| stat_part(&sid) != o || !alts.is_empty()) {
                     continue;
                 }
-                let f = with_dir(filter_of(&sid, negated, value));
+                let f = filter_of(&sid, negated, value);
                 if !alts.is_empty() {
                     let fs: Vec<Value> =
-                        std::iter::once(f.clone()).chain(alts.iter().map(|a| with_dir(filter_of(&a.0, a.1, a.2)))).collect();
+                        std::iter::once(f.clone()).chain(alts.iter().map(|a| filter_of(&a.0, a.1, a.2))).collect();
                     // 후보가 똑같은 줄끼리는 같은 스탯이다 (지팡이의 '주문 피해 #% 증폭' 두 줄은 둘 다 지팡이용 스탯 —
                     // 후보 셋은 마법봉·지팡이·집중구용, 2026-12-13) → 거래소는 합친 값 하나로 가지므로 후보마다 값을 더해 한 줄로
                     let ids = |v: &[Value]| {
@@ -2729,7 +2858,9 @@ fn apply_dir(f: &mut Value, line: &str, d: Dir, current: Option<bool>) {
             let sign = line_sign(line, t);
             let trade_up = (d == Dir::Up) == (sign > 0.0);
             let mut t2 = t;
-            if d != now && pair_numbers(&strip_ranges(line)).is_none() {
+            if let (true, Some(v)) = (d != now, pair_bound(line, current, !trade_up)) {
+                t2 = v; // 피해 'A~B'는 양쪽 범위 반대쪽 끝의 평균
+            } else if d != now {
                 let cur = numbers(&strip_ranges(line)).first().and_then(|&(a, b)| strip_ranges(line)[a..b].parse::<f64>().ok());
                 let at_current = match tier_rolls(line).as_slice() {
                     [(_, lo, hi)] => use_now(current, *lo, *hi),
@@ -2813,8 +2944,13 @@ pub fn mod_conditions(defs: &Defs, item: &ParsedItem) -> HashMap<String, Cond> {
             continue;
         }
         let line = label.lines().find(|l| !numbers(&strip_ranges(l)).is_empty()).unwrap_or(&label);
-        let Some((t, rule)) = filter_dir(f, line) else { continue };
         let Some(id) = f["id"].as_str() else { continue };
+        // 숫자가 여럿인 줄은 검색이 거는 그 수로 방향을 정한다 ('레벨 2당 정신력 -1'은 2가 아니라 -1)
+        let sd = crate::statdesc::get(item.game);
+        let table = id.split_once('.').and_then(|(sec, _)| defs.stats.get(sec));
+        let slot = label.lines().find_map(|l| value_slot(table, sd.as_deref(), l, id));
+        let line = slot.as_deref().unwrap_or(line);
+        let Some((t, rule)) = filter_dir(f, line) else { continue };
         let sign = line_sign(line, t);
         let mem_key = crate::optdirs::key_of(item.game, id);
         let dir = crate::optdirs::get(&mem_key).map_or(rule, |d| from_trade(d, sign));
@@ -3358,6 +3494,27 @@ mod tests {
         assert_eq!(min("초당 생명력 재생 1.5(1.2-1.8)"), 1.2); // 소수 → 계층 최소값
         assert_eq!(min("번개 피해 1(1-2)~4(3-4) 추가"), 2.5); // 양 끝 다 현재값 → (1+4)/2
         assert_eq!(min("번개 피해 2(1-2)~34(31-43) 추가"), 16.5); // 앞만 현재값 → (2+31)/2
+        // 한쪽에만 범위가 적힌 줄도 두 수의 평균
+        assert_eq!(min("공격 시 번개 피해 1~32(28-32) 추가"), 14.5); // (1+28)/2
+        assert_eq!(min("화염 피해 12(8-14)~20 추가"), 14.0); // (8+20)/2
+        assert_eq!(min("공격 시 화염 피해 2(1-2)~3 추가"), 2.5); // 앞은 현재값 → (2+3)/2
+        assert_eq!(min("Adds 1-32(28-32) Lightning Damage"), 14.5);
+        // 숫자가 여럿인 줄: 문구의 '#' 자리에 온 수만 (범위까지)
+        let slot = |t: &str, l: &str| slot_in(t, l);
+        assert_eq!(slot("충전 획득 시 #% 확률로 충전 1개 추가 획득", "충전 획득 시 50(40-60)% 확률로 충전 1개 추가 획득").as_deref(), Some("50(40-60)"));
+        assert_eq!(slot("힘 #당 비무장 피해 1% 증폭", "힘 5당 비무장 피해 1% 증폭").as_deref(), Some("5"));
+        assert_eq!(slot("1레벨당 모든 능력치 #", "1레벨당 모든 능력치 +1").as_deref(), Some("1"));
+        assert_eq!(slot("레벨 2당 정신력 #", "레벨 2당 정신력 -1").as_deref(), Some("-1"));
+        assert_eq!(slot("냉기 저항 5%당 생명력 #% 증가", "냉기 저항 5%당 생명력 3(2-4)% 감소").as_deref(), Some("3(2-4)"));
+        assert_eq!(slot("최대치의 #%~#%와 동일한 피해", "최대치의 6(6-8)%~10(10-12)%와 동일한 피해").as_deref(), Some("6(6-8)~10(10-12)"));
+        assert_eq!(slot("이동 속도가 0%-#% 중 무작위로 증가", "이동 속도가 0%-40% 중 무작위로 증가").as_deref(), Some("40"));
+        assert_eq!(slot("부활 타이머 -#초", "부활 타이머 -1.5(1-2)초").as_deref(), Some("1.5(1-2)"));
+        // 피해 'A~B'의 ↓는 양쪽 범위 최대값의 평균 이하
+        assert_eq!(pair_bound("번개 피해 1~28(28-32) 추가", None, true), Some(16.5));
+        assert_eq!(pair_bound("1(1-5)~34(31-43) 추가", None, true), Some(24.0));
+        assert_eq!(pair_bound("1(1-5)~34(31-43) 추가", Some(true), true), Some(17.5));
+        assert_eq!(slot("힘 10당 피해 #% 증가", "힘 20당 피해 5% 증가"), None); // 틀에 적힌 수가 다름
+        assert_eq!(slot("피해 #~# 보유, 하나당 #~#", "피해 8~12 보유, 하나당 +3~+4"), None); // 값이 둘
         assert_eq!(mod_filter("무언가 2(3-1)% 감소", "x", true, None)["value"]["max"], -2.0);
         assert_eq!(mod_filter("무언가 24(25-20)% 감소", "x", true, None)["value"]["max"], -20.0);
         // 방향 낱말 뒤집기는 양쪽으로, 섞여 있어도 한 번에
@@ -5037,6 +5194,8 @@ mod affix {
         // 거래소 사전의 스탯 id ('id|번호'는 번호 앞까지) — '거래소에 있는가'는 이것으로
         let trade_ids: std::collections::HashSet<&str> = defs.stats.values().flat_map(|s| s.text_of.keys()).map(|k| k.split('|').next().unwrap_or(k)).collect();
         let _ = std::fs::create_dir_all(out_dir.join("affix_items"));
+        // 옵션 창에서 방향(↑↓)·기준값(현재/계층)을 바꿔도 자기 아이템이 걸리는가 — 줄과 조건이 같으면 결과도 같아 한 번만 본다
+        let turned: std::sync::Mutex<HashSet<String>> = Default::default();
         // 아이템마다 따로 점검한다 → 코어마다 나눠 돌리고 결과는 아이템 차례대로 잇는다 (2026-12-22)
         let check = |it_src: &crate::client::mods_dump::AffixItem| -> (String, String) {
             let mut rep = String::new();
@@ -5099,8 +5258,65 @@ mod affix {
                     // 0을 넘는 범위('(-40-+40)', 고유)는 부호째로, 나머지는 크기로 (뒤집힌 '감소' 줄은 부호가 반대)
                     let v = filters.first().and_then(|f| f["value"]["min"].as_f64().or_else(|| f["value"]["max"].as_f64()));
                     let inside = |v: f64, a: f64, b: f64| v >= a.min(b) - 1e-6 && v <= a.max(b) + 1e-6;
-                    match (m.range, v) {
+                    // 이 아이템 자신이 걸리는 조건인가, 거래소 문구에 값 자리가 있는데 값 없이 걸지 않았나 — 조건마다 본다.
+                    // 범위 안인지만 보고 숫자 여럿인 줄은 안 봐서 '번개 피해 1~4(4-6)'가 최소 4로 걸리는 것을 놓쳤다 (2026-12-22)
+                    let own_of = |f: &Value| -> Option<f64> {
+                        let n: u32 = f["id"].as_str()?.strip_prefix(prefix.as_str())?.split('|').next()?.parse().ok()?;
+                        // 정답과 문구가 같은 다른 번호는 줄이 하나일 때만 (어느 줄의 것인지 알 수 있게)
+                        m.range.own.iter().find(|o| o.0 == n).or(match &m.range.own[..] { [o] => Some(o), _ => None })?.1
+                    };
+                    let excluded = filters.iter().any(|f| {
+                        own_of(f).is_some_and(|x| {
+                            // 거래소 값은 0.01까지 반올림한다. '감소' 줄은 부호가 반대라 상한은 크기로
+                            f["value"]["min"].as_f64().is_some_and(|v| v > x + 0.011) || f["value"]["max"].as_f64().is_some_and(|v| v < -x.abs() - 0.011)
+                        })
+                    });
+                    let no_value = filters.iter().any(|f| {
+                        own_of(f).is_some() && f.get("value").is_none() && f["id"].as_str().and_then(|id| explicit.text_of.get(id)).is_some_and(|t| t.contains('#'))
+                    });
+                    // 거래소 문구는 '증가'인데 줄은 '감소'(또는 반대) → 거래소 값의 부호가 반대라 상한으로 걸려야 한다.
+                    // 정답 값은 줄에 보이는 크기라 위의 비교로는 못 잡는다
+                    let downs = |s: &str| s.matches("감소").count() + s.matches("감폭").count();
+                    let ups = |s: &str| s.matches("증가").count() + s.matches("증폭").count();
+                    let line_all = m.lines.join("\n");
+                    let wrong_sign = m.range.own.len() == 1
+                        && filters.iter().any(|f| {
+                            let Some(tx) = f["id"].as_str().and_then(|id| explicit.text_of.get(id)).filter(|t| t.contains('#')) else { return false };
+                            let flipped = downs(tx) != downs(&line_all) && downs(tx) + ups(tx) == downs(&line_all) + ups(&line_all);
+                            flipped && f["value"]["min"].as_f64().is_some_and(|v| v > 0.0)
+                        });
+                    let mut turn_bad: Vec<String> = Vec::new();
+                    let turn_key = format!("{sec} {} {line_all} {filters:?}", it_src.label.contains("_unique_"));
+                    if let ([key], [(_, Some(x))], true) = (&m.sel[..], &m.range.own[..], v.is_some() && turned.lock().unwrap().insert(turn_key)) {
+                        for (d, now) in [(Dir::Up, false), (Dir::Up, true), (Dir::Down, false), (Dir::Down, true)] {
+                            let sel: BTreeSet<String> = [key.clone(), dir_key(key, d), base_key(key, now)].into_iter().collect();
+                            let (q, _) = build_query(&defs, &it, &sel, "securable", Variant::Auto);
+                            let fs = q["query"]["stats"].as_array().into_iter().flatten().flat_map(|g| g["filters"].as_array().into_iter().flatten());
+                            for (f, was) in fs.zip(&filters) {
+                                // 거래소 값: 기본 조건이 상한이면 부호가 반대인 줄
+                                let x = if was["value"]["max"].is_number() && !was["value"]["min"].is_number() { -x.abs() } else { *x };
+                                let (lo, hi) = (f["value"]["min"].as_f64(), f["value"]["max"].as_f64());
+                                let ok = match (lo, hi) {
+                                    (None, None) => false,
+                                    // 현재값 기준이면 이 아이템의 값 그대로
+                                    _ if now => lo.or(hi).is_some_and(|b| (b - x).abs() <= 0.011),
+                                    _ => lo.is_none_or(|b| b <= x + 0.011) && hi.is_none_or(|b| b >= x - 0.011),
+                                };
+                                if !ok {
+                                    turn_bad.push(format!("{d:?} {} {}", if now { "현재값" } else { "계층값" }, f["value"]));
+                                }
+                            }
+                        }
+                    }
+                    if !turn_bad.is_empty() {
+                        let _ = writeln!(rep, "  <화살표> 「{line_all}」 기본 {} → {}", filters[0]["value"], turn_bad.join(", "));
+                    }
+                    match (m.range.one, v) {
                         (Some((a, b)), Some(v)) if filters.len() == 1 && !inside(v, a, b) && !inside(v.abs(), a.abs(), b.abs()) => "값 범위 밖",
+                        _ if excluded => "자기 값이 빠짐",
+                        _ if wrong_sign => "부호 반대",
+                        _ if !turn_bad.is_empty() => "방향 바꾸면 빠짐",
+                        _ if no_value => "값 없이 검색",
                         _ if !missing_trade.is_empty() => "일부 거래소에 없음",
                         _ => "맞음",
                     }
@@ -5120,7 +5336,7 @@ mod affix {
                         want,
                         if missing_trade.is_empty() { String::new() } else { format!(" (거래소에 없음 {missing_trade:?})") },
                         got,
-                        filters.first().map(|f| f["value"].to_string()).unwrap_or_default(),
+                        filters.iter().map(|f| f["value"].to_string()).collect::<Vec<_>>().join(" "),
                         if info.unmatched.is_empty() { String::new() } else { format!(" 못 이음 {:?}", info.unmatched) },
                         if bad_ids.is_empty() { String::new() } else { format!(" 사전에 없는 id {bad_ids:?}") },
                     );
@@ -5156,9 +5372,11 @@ mod affix {
             }
             (rep, summary)
         };
+        // WORKERS: 종류를 나눠 여러 개를 함께 돌릴 때 하나가 쓸 스레드 수 (없으면 코어 수)
+        let n_workers = std::env::var("WORKERS").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
         let next = std::sync::atomic::AtomicUsize::new(0);
         let mut done: Vec<(usize, (String, String))> = std::thread::scope(|sc| {
-            let workers: Vec<_> = (0..std::thread::available_parallelism().map_or(4, |n| n.get()))
+            let workers: Vec<_> = (0..n_workers)
                 .map(|_| {
                     sc.spawn(|| {
                         let mut mine = Vec::new();
