@@ -1697,6 +1697,11 @@ fn is_choice_id(defs: &Defs, game: Game, section: &str, sid: &str) -> bool {
     !text.is_some_and(|t| t.contains('#'))
 }
 
+/// 같은 옵션을 여러 줄 골랐고 거래소가 그 줄 수를 값으로 갖는 조건인가 (POE2의 값 없는 'id|번호')
+fn repeat_counts(game: Game, f: &Value, lines: usize) -> bool {
+    lines > 1 && game == Game::Poe2 && f["value"].is_null() && f["id"].as_str().is_some_and(|id| id.contains('|'))
+}
+
 /// 값이 크기가 아니라 번호인 스탯 — 같은 값만 같은 물건이라 최소·최대를 같게 건다.
 /// 군단 주얼(영웅적인 비극·죽지 않는 증오)의 '공적 #개 추모'·'영혼 #개를 더럽힌 것을 찬미함': # 가 시드 번호
 /// (2026-12-18 사용자 요청, 실검색 stat_3418580811|21 644개)
@@ -2322,8 +2327,15 @@ pub fn build_query_with(
             }
         };
         let mut out: Vec<Value> = Vec::new();
-        for (f, label, texts) in merged {
-            info.criteria.push(format!("{label}: {}{}", texts.join(" + "), extra_of(&f, &texts)));
+        for (mut f, label, texts) in merged {
+            // 값 없는 'id|번호' 옵션이 여러 줄(마법사의 피 '루비의 유산' 두 줄): 거래소 값이 그 줄 수다 → 고른 줄 수 이상
+            // (2026-12-24 실검색: 유산 14종 중 하나라도 2 이상 → 2167개, 받은 10개 모두 같은 유산이 두 줄 이상)
+            if repeat_counts(item.game, &f, texts.len()) {
+                f["value"] = json!({"min": texts.len()});
+                info.criteria.push(format!("{label}: {} ({}개 이상)", texts[0], texts.len()));
+            } else {
+                info.criteria.push(format!("{label}: {}{}", texts.join(" + "), extra_of(&f, &texts)));
+            }
             out.push(f);
         }
         if !out.is_empty() {
@@ -3537,6 +3549,33 @@ mod tests {
         assert!(is_merc_support("냉기 추가 (등급: 2)") && !is_merc_support("화염 벽"));
         // 주소에 넣는 쿼리: 따옴표·한글은 인코딩, 괄호·콜론·쉼표는 그대로 (주소 길이를 아낀다)
         assert_eq!(q_param(&json!({"a": "가 b"})), "{%22a%22:%22%EA%B0%80%20b%22}");
+    }
+
+    /// 같은 유산이 두 줄이면 '2 이상', 한 줄이면 값 없이 (마법사의 피)
+    #[test]
+    fn repeated_choice_lines() {
+        let entry = |id: &str, text: &str| json!({"id": id, "text": text, "type": "explicit"});
+        let mut defs = Defs::default();
+        let mut t = StatTables::default();
+        for e in [entry("explicit.stat_264262054|9", "루비의 유산"), entry("explicit.stat_264262054|11", "은의 유산")] {
+            let (id, text) = (e["id"].as_str().unwrap().to_string(), e["text"].as_str().unwrap().to_string());
+            t.raw.insert(text.clone(), id.clone());
+            t.text_of.insert(id, text);
+        }
+        defs.stats.insert("explicit".into(), t);
+        let text = "아이템 종류: 허리띠\n아이템 희귀도: 고유\n마법사의 피\n특수 허리띠\n--------\n아이템 레벨: 80\n--------\n\
+                    { 고유 속성 부여 }\n루비의 유산 — 변경이 불가능한 값\n{ 고유 속성 부여 }\n은의 유산 — 변경이 불가능한 값\n\
+                    { 고유 속성 부여 }\n루비의 유산 — 변경이 불가능한 값\n";
+        let item = crate::item::parse(text, Game::Poe2).unwrap();
+        let filters = |keys: &[&str]| {
+            let sel: BTreeSet<String> = keys.iter().map(|k| k.to_string()).collect();
+            build_query_with(&defs, &item, &sel, "any", Variant::Auto, None, None).0["query"]["stats"][0]["filters"].clone()
+        };
+        assert_eq!(filters(&["mod:0"]), json!([{"id": "explicit.stat_264262054|9"}]));
+        assert_eq!(
+            filters(&["mod:0", "mod:1", "mod:2"]),
+            json!([{"id": "explicit.stat_264262054|9", "value": {"min": 2}}, {"id": "explicit.stat_264262054|11"}])
+        );
     }
 
     #[test]

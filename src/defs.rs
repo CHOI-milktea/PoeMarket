@@ -174,6 +174,7 @@ pub struct StaticItem {
     pub art: Option<String>,
 }
 
+#[cfg_attr(test, derive(Default))]
 pub struct Defs {
     /// static 품목 (거래소가 준 순서 — 같은 id를 가진 이름 중 앞의 것을 고르는 데 순서가 쓰인다)
     pub statics: Vec<StaticItem>,
