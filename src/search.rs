@@ -1369,6 +1369,9 @@ pub fn mod_options_with(defs: &Defs, item: &ParsedItem, sd: Option<&StatDesc>) -
     if !item.corrupted && matches!(item.rarity.as_str(), "일반" | "마법" | "희귀" | "고유" | "젬") {
         out.push(("not_corrupted".into(), "타락 제외".into(), true, "flag"));
     }
+    if let Some((lo, hi, on)) = unique_mod_count(&groups, item) {
+        out.push(("mod_count".into(), format!("속성 부여 {}", count_text(lo, hi)), on, "flag"));
+    }
     if item.unidentified {
         out.push(("unidentified".into(), "미확인".into(), true, "flag"));
     }
@@ -1695,6 +1698,24 @@ fn is_choice_id(defs: &Defs, game: Game, section: &str, sid: &str) -> bool {
     }
     let text = [&defs.stats, &defs.en_stats].into_iter().find_map(|t| t.get(section).and_then(|t| t.text_of.get(sid)));
     !text.is_some_and(|t| t.contains('#'))
+}
+
+/// 고유 아이템의 일반 옵션 수 (최소, 최대, 기본 체크) — 붙는 옵션 수가 다른 고유가 있어 값이 다르다
+/// (창백한 군주의 요구 2줄·3줄, 2026-12-27 사용자 요청). 거래소 유사 옵션 '# 속성 부여'가 고유의 일반 옵션을 센다:
+/// 고정 속성·인챈트는 빼고, 중복 줄은 따로 (2026-12-27 POE2 실검색: 창백한 군주의 요구 2·3, 마법사의 피 5 — 받은 30개 모두 일치).
+/// 한 옵션이 여러 줄이면 거래소가 옵션으로 세는지 줄로 세는지 몰라 둘 다 들어가게 범위로.
+/// 바알 고유 속성·분열·훼손(접두·접미 머리말)이 붙은 고유는 세는 법을 확인하지 못해 기본 체크는 끈다.
+fn unique_mod_count(groups: &[Vec<String>], item: &ParsedItem) -> Option<(usize, usize, bool)> {
+    if item.game != Game::Poe2 || item.rarity != "고유" || item.unidentified || !item.has_headers || groups.is_empty() {
+        return None;
+    }
+    let sure = !item.mutated && item.fractured_mods.is_empty() && item.prefixes + item.suffixes == 0;
+    let extra = item.fractured_mods.len();
+    Some((groups.len() + extra, groups.iter().map(Vec::len).sum::<usize>() + extra, sure))
+}
+
+fn count_text(lo: usize, hi: usize) -> String {
+    if lo == hi { format!("{lo}개") } else { format!("{lo}~{hi}개") }
 }
 
 /// 같은 옵션을 여러 줄 골랐고 거래소가 그 줄 수를 값으로 갖는 조건인가 (POE2의 값 없는 'id|번호')
@@ -2402,7 +2423,7 @@ pub fn build_query_with(
     }
 
     // 빈 접두어·접미어 자리 (마법 아이템 옵션 칸): 거래소 유사 옵션 '# 빈 접두어 속성 부여' 1 이상 — 일반 묶음에 함께
-    let empty: Vec<Value> = [("empty_prefix", "pseudo.pseudo_number_of_empty_prefix_mods", "빈 접두어 1개"), ("empty_suffix", "pseudo.pseudo_number_of_empty_suffix_mods", "빈 접미어 1개")]
+    let mut counts: Vec<Value> = [("empty_prefix", "pseudo.pseudo_number_of_empty_prefix_mods", "빈 접두어 1개"), ("empty_suffix", "pseudo.pseudo_number_of_empty_suffix_mods", "빈 접미어 1개")]
         .into_iter()
         .filter(|(key, ..)| sel(key))
         .map(|(_, id, text)| {
@@ -2410,10 +2431,15 @@ pub fn build_query_with(
             json!({"id": id, "value": {"min": 1}})
         })
         .collect();
-    if !empty.is_empty() {
+    // 고유의 옵션 수: 같은 수만
+    if let (true, Some((lo, hi, _))) = (sel("mod_count"), unique_mod_count(&groups, item)) {
+        info.criteria.push(format!("속성 부여: {}", count_text(lo, hi)));
+        counts.push(json!({"id": "pseudo.pseudo_number_of_affix_mods", "value": {"min": lo, "max": hi}}));
+    }
+    if !counts.is_empty() {
         match stats.iter_mut().find(|g| g["type"] == "and") {
-            Some(g) => g["filters"].as_array_mut().unwrap().extend(empty),
-            None => stats.push(json!({"type": "and", "filters": empty})),
+            Some(g) => g["filters"].as_array_mut().unwrap().extend(counts),
+            None => stats.push(json!({"type": "and", "filters": counts})),
         }
     }
 
@@ -3576,6 +3602,33 @@ mod tests {
             filters(&["mod:0", "mod:1", "mod:2"]),
             json!([{"id": "explicit.stat_264262054|9", "value": {"min": 2}}, {"id": "explicit.stat_264262054|11"}])
         );
+    }
+
+    /// 고유는 옵션 수를 기본 체크로 (창백한 군주의 요구 2줄·3줄). 확인 못 한 꼴은 체크를 끄고, 고유가 아니면 없다
+    #[test]
+    fn unique_mod_counts() {
+        let defs = Defs::default();
+        let head = "아이템 종류: 주얼\n아이템 희귀도: 고유\n창백한 군주의 요구\n다이아몬드\n--------\n아이템 레벨: 80\n--------\n";
+        let low = "{ 고유 속성 부여 }\n하위 마술 친화력 부여\n{ 고유 속성 부여 }\n중위 흐름 친화력 부여\n";
+        let row = |text: &str, game: Game| {
+            let item = crate::item::parse(text, game).unwrap();
+            let row = mod_options_with(&defs, &item, None).into_iter().find(|m| m.0 == "mod_count").map(|m| (m.1, m.2));
+            let sel: BTreeSet<String> = ["mod_count".to_string()].into_iter().collect();
+            let q = build_query_with(&defs, &item, &sel, "any", Variant::Auto, None, None).0;
+            (row, q["query"]["stats"][0]["filters"][0]["value"].clone())
+        };
+        let two = format!("{head}{low}");
+        assert_eq!(row(&two, Game::Poe2), (Some(("속성 부여 2개".into(), true)), json!({"min": 2, "max": 2})));
+        // 고정 속성·인챈트는 세지 않는다
+        let three = format!("{head}{{ 타락 향상 }}\n힘 +4\n--------\n{{ 고정 속성 부여 }}\n힘 +5\n--------\n{low}{{ 고유 속성 부여 }}\n상위 탄력성 친화력 부여\n");
+        assert_eq!(row(&three, Game::Poe2), (Some(("속성 부여 3개".into(), true)), json!({"min": 3, "max": 3})));
+        // 한 옵션이 두 줄
+        let wide = format!("{two}{{ 고유 속성 부여 }}\n힘 +5\n민첩 +5\n");
+        assert_eq!(row(&wide, Game::Poe2), (Some(("속성 부여 3~4개".into(), true)), json!({"min": 3, "max": 4})));
+        let desecrated = format!("{two}{{ 훼손된 접두어 속성 부여 }}\n힘 +5\n");
+        assert_eq!(row(&desecrated, Game::Poe2).0, Some(("속성 부여 3개".into(), false)));
+        assert_eq!(row(&two, Game::Poe1), (None, Value::Null));
+        assert_eq!(row(&two.replace("희귀도: 고유", "희귀도: 희귀"), Game::Poe2), (None, Value::Null));
     }
 
     #[test]
