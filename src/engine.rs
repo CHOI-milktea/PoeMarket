@@ -34,6 +34,26 @@ pub enum Answer {
     Receiving { have: usize, total: i64 },
     /// 교환소 품목이 아니다 → 거래소 검색 (3b)
     TradeSearch,
+    /// 미확인 고유 → 그 베이스의 고유들 (그림에 마우스를 올리면 이름·poe.ninja 시세)
+    Uniques { base: String, picks: Vec<UniquePick> },
+}
+
+/// 미확인 고유 창의 한 칸
+#[derive(Debug, Clone)]
+pub struct UniquePick {
+    pub name: String,
+    /// 그림이 없으면(게임 데이터를 못 읽음) 이름을 적는다
+    pub icon: Option<Arc<crate::icons::IconRef>>,
+    pub price: UniquePrice,
+}
+
+#[derive(Debug, Clone)]
+pub enum UniquePrice {
+    Some(Money),
+    /// poe.ninja에 그 고유의 값이 없다
+    Missing,
+    /// 시세를 아직 받는 중 (있는지 없는지 모른다)
+    Pending,
 }
 
 /// 화폐 수량 하나: '14.5× [그림] 카오스 오브'
@@ -346,7 +366,39 @@ impl Engine {
 
     /// 화폐류면 시세를 바로 낸다 (거래가 없으면 안내).
     pub fn answer(&self, item: &ParsedItem) -> Answer {
-        self.answer_at(item, 0)
+        match self.answer_at(item, 0) {
+            Answer::TradeSearch => self.unidentified_uniques(item).unwrap_or(Answer::TradeSearch),
+            a => a,
+        }
+    }
+
+    /// 미확인 고유면 그 베이스의 고유들 (하나뿐이어도). 목록에 없는 베이스면 None → 예전처럼 베이스로 거래소 검색
+    fn unidentified_uniques(&self, item: &ParsedItem) -> Option<Answer> {
+        if !item.unidentified || item.rarity != "고유" || !item.name.is_empty() {
+            return None;
+        }
+        let (defs, _, prices) = self.search_defs(item.game)?;
+        let names = defs.uniques_of(&item.base_type);
+        if names.is_empty() {
+            return None;
+        }
+        let wanted = unique_art_hints(&defs, prices.as_deref(), &item.base_type, &names);
+        let icons = crate::icons::uniques(item.game, &item.base_type, &wanted);
+        let prices = prices.filter(|p| p.ninja_unique_count() > 0);
+        let mut it = item.clone();
+        let picks = names
+            .into_iter()
+            .zip(icons)
+            .map(|(name, icon)| {
+                it.name = name.clone();
+                let price = match &prices {
+                    Some(p) => ninja_unique(p, &it).map_or(UniquePrice::Missing, UniquePrice::Some),
+                    None => UniquePrice::Pending,
+                };
+                UniquePick { name, icon, price }
+            })
+            .collect();
+        Some(Answer::Uniques { base: item.base_type.clone(), picks })
     }
 
     /// 시세 창 [◀ 이전 시간]/[다음 시간 ▶]: 거래가 있던 시간대를 최근부터 세어 back번째 시세
@@ -705,6 +757,16 @@ fn stack_value(p: &Prices, item: Option<&str>, stack: Option<u32>, price: f64, i
     Some((format!("×{}", group(n)), Money { amount: fmt(amount), cur: cur.to_string(), name: String::new() }))
 }
 
+/// 고유 이름마다 poe.ninja가 알려 주는 그림 경로 — 게임의 보관함 표보다 먼저 쓴다
+/// (서판·유물은 그 표에 없고, 베이스마다 그림이 다른 고유 '장대한 파장'도 여기 것이 맞다)
+fn unique_art_hints(defs: &Defs, prices: Option<&Prices>, base: &str, names: &[String]) -> Vec<(String, Option<String>)> {
+    let art = |n: &String| {
+        let (en, en_base) = defs.unique_en.get(&(n.clone(), base.to_string()))?;
+        prices?.ninja_uniques(en, en_base).into_iter().find_map(|l| l.2.i.clone())
+    };
+    names.iter().map(|n| (n.clone(), art(n))).collect()
+}
+
 /// 고유 아이템의 poe.ninja 시세 (국제 서버 매물 기준, 옵션 수치는 보지 않는 고유당 값 하나).
 /// 화폐는 묶음 값과 같은 차례: POE2 엑잘 → 카오스 1개 이상이면 카오스 → 신성 1개 이상이면 신성, POE1 카오스 → 신성.
 /// 환율은 poe.ninja 고유 시세 응답의 것 (poe.ninja 화면과 같은 값). POE1은 링크(5·6링크면 그 줄, 아니면 링크 없는 줄)를 맞추고,
@@ -809,6 +871,7 @@ mod tests {
         let orb = parse("아이템 종류: 스택 가능 화폐\n아이템 희귀도: 화폐\n신성한 오브\n--------\n중첩 개수: 1/10");
         let kind = |a: Answer| match a {
             Answer::TradeSearch => "거래소 검색",
+            Answer::Uniques { .. } => "미확인 고유",
             Answer::Preparing => "준비 중",
             _ => "시세",
         };
@@ -869,6 +932,7 @@ mod tests {
         eng.prices.lock().unwrap().insert(Game::Poe1, Arc::new(p));
         let show = |text: &str| match eng.answer(&crate::item::parse(text, Game::Poe1).unwrap()) {
             Answer::TradeSearch => "거래소 검색".to_string(),
+            Answer::Uniques { .. } => "미확인 고유".to_string(),
             Answer::Preparing => "준비 중".to_string(),
             Answer::Price { status, criteria, .. } => format!("시세 ({status}) {criteria:?}"),
             Answer::Notice { message, .. } => format!("안내: {message}"),
@@ -938,6 +1002,7 @@ mod tests {
         eng.prepare_now(Game::Poe1).expect("시세");
         let kind = |text: &str| match eng.answer(&crate::item::parse(text, Game::Poe1).unwrap()) {
             Answer::TradeSearch => "거래소 검색".to_string(),
+            Answer::Uniques { .. } => "미확인 고유".to_string(),
             Answer::Preparing => "준비 중".to_string(),
             Answer::Price { status, .. } => format!("시세 ({status})"),
             Answer::Notice { message, .. } => format!("안내: {message}"),
@@ -1591,11 +1656,29 @@ mod ninja_live {
         let league = std::env::var("LEAGUE").unwrap_or_else(|_| "Conquerors of Wraeclast".into());
         let cache = Cache::new(std::path::PathBuf::from(dir));
         let http = Http::new().unwrap();
-        crate::defs::get_en(Some(&http), &cache, game, "items", None).expect("영어 아이템 목록");
+        // 영어 목록은 없을 때만 받는다 — 새것만 받으면 한글 목록과 시점이 달라 이름 다리가 끊긴다
+        if Defs::load(None, &cache, game, None).is_none_or(|d| d.unique_en.is_empty()) {
+            crate::defs::get_en(Some(&http), &cache, game, "items", None).expect("영어 아이템 목록");
+        }
         assert!(!crate::defs::needs_refresh(&cache, game, Some(&league)), "정의가 낡아 카카오에 요청하게 된다 — 멈춤");
         let t0 = std::time::Instant::now();
         let p = Warm::new(game, league).refresh(Some(&http), &cache).expect("시세");
         println!("받기 {:.1}초, 고유 다리 {}개, poe.ninja 고유 줄 {}개", t0.elapsed().as_secs_f64(), p.defs.unique_en.len(), p.ninja_unique_count());
+        // GGPK=<Content.ggpk> ICONS_DIR=<사본 폴더>: 모든 베이스의 고유 그림을 꺼내 보고 빠진 것을 적는다
+        if let (Ok(g), Ok(_)) = (std::env::var("GGPK"), std::env::var("ICONS_DIR")) {
+            crate::icons::set_ggpk(game, std::path::Path::new(&g));
+            let mut bases: Vec<&String> = p.defs.unique_en.keys().map(|k| &k.1).collect();
+            bases.sort();
+            bases.dedup();
+            let (mut n, mut none) = (0, Vec::new());
+            for b in bases {
+                let names = p.defs.uniques_of(b);
+                let icons = crate::icons::uniques(game, b, &unique_art_hints(&p.defs, Some(&p), b, &names));
+                n += names.len();
+                none.extend(names.iter().zip(icons).filter(|x| x.1.is_none()).map(|x| format!("{} ({b})", x.0)));
+            }
+            println!("고유 {n}개 중 그림 없음 {}개: {none:?}", none.len());
+        }
         for f in std::env::var("ITEMS").unwrap_or_default().split(';').filter(|f| !f.is_empty()) {
             let text = std::fs::read_to_string(f).unwrap();
             let it = crate::item::parse(&text, game).unwrap();

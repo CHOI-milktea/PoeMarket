@@ -24,9 +24,9 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorInfo, GetCursorPos, KillTimer, LoadCursorW, PostMessageW, RegisterClassW,
-    SetCursor, CURSORINFO, CURSOR_SHOWING, HTCLIENT, IDC_ARROW,
+    SetCursor, CURSORINFO, CURSOR_SHOWING, HTCLIENT, HTTRANSPARENT, IDC_ARROW,
     SetTimer, SetWindowPos, ShowWindow, HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR,
+    SWP_SHOWWINDOW, SW_HIDE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR,
     WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -129,6 +129,8 @@ pub enum Action {
     RememberDps(String, u8),
     /// 시세 창 [◀ 이전 시간]/[다음 시간 ▶] — 거래가 있던 시간대를 최근부터 센 번호
     PriceHour(usize),
+    /// 미확인 고유 창에서 누른 고유 이름 → 그 고유의 미확인 매물 검색
+    SearchUnique(String),
 }
 
 /// 설정 창의 리그 격자: 일반 리그 줄 위, 하드코어 줄 아래 (줄마다 2개씩, 받은 순서대로).
@@ -201,6 +203,8 @@ enum Kind {
     Band { even: bool, box_lr: Option<(i32, i32)>, box_h: i32, segs: Vec<Placed>, plain: bool, box_if: Option<String> },
     /// 그림 하나 (시세 창 제목 옆) — 칸 크기로 줄여 둔 것
     Icon(std::sync::Arc<crate::icons::Prepared>),
+    /// 미확인 고유 창의 칸 바탕 — 마우스를 올린 칸(번호)만 밝게
+    PickCell(usize),
 }
 
 /// 띠 안의 조각
@@ -311,6 +315,8 @@ pub enum Line {
     /// 오른쪽 끝에 붙는 조각들 한 줄. title이 있으면 왼쪽에 제목 (옵션 창 머리 '창백한 군주의 요구 …… poe.ninja 15.24× [그림]'),
     /// 없으면 조각만 (무기 고유: DPS 줄 밑에)
     RightSegs { title: Option<(String, COLORREF)>, segs: Vec<Seg> },
+    /// 미확인 고유 창: 고유 그림 격자 (Overlay::picks). 마우스를 올리면 이름·시세가 뜬다
+    UniqueGrid,
 }
 
 pub struct Overlay {
@@ -354,6 +360,10 @@ pub struct Overlay {
     details: Vec<Option<std::sync::Arc<crate::search::ListingDetail>>>,
     hover: Option<usize>,
     hover_rows: Vec<(i32, i32, usize)>,
+    /// 미확인 고유 창의 고유들 (게임, 칸 차례)과 칸 자리
+    picks: Option<(crate::watcher::Game, Vec<crate::engine::UniquePick>)>,
+    pick_cells: Vec<RECT>,
+    searching: bool,
     pos: Option<(i32, i32)>,
     anchor: (i32, i32),
     visible: bool,
@@ -453,6 +463,15 @@ fn small_or_big(game: crate::watcher::Game, m: &crate::engine::Money) -> Vec<Seg
         None => v.push(Seg::Text(format!(" {}", m.cur), Font::Body, FG)),
     }
     v
+}
+
+/// 고유 n개를 놓을 줄당 칸 수 — 가로가 조금 긴 격자 (넷까지는 한 줄)
+fn unique_cols(n: usize) -> usize {
+    if n <= 4 {
+        n.max(1)
+    } else {
+        ((n as f64 * 1.8).sqrt().ceil() as usize).max(4)
+    }
 }
 
 /// 고유 poe.ninja 시세 조각: 'poe.ninja 15.24× [그림]' (결과 창·옵션 창 오른쪽 위)
@@ -695,6 +714,9 @@ impl Overlay {
                 details: Vec::new(),
                 hover: None,
                 hover_rows: Vec::new(),
+                picks: None,
+                pick_cells: Vec::new(),
+                searching: false,
                 groups: Vec::new(),
                 size: (0, 0),
                 size_prev: (0, 0),
@@ -795,6 +817,7 @@ impl Overlay {
         let box_size = |_h: i32| (one as f64 * 0.75).round() as i32;
         let mut bands = false; // Line::Banded를 만난 뒤부터
         let mut hover_rows = Vec::new();
+        let mut pick_cells = Vec::new();
         let band_pad = p(5.0);
         let mut band_i = 0usize;
         // 띠 시작: (칸 목록에서 띠를 끼울 자리, 띠 위 끝)
@@ -1146,6 +1169,39 @@ impl Overlay {
                     }
                     y += p(2.0);
                 }
+                Line::UniqueGrid => {
+                    let picks = self.picks.as_ref().map(|p| p.1.as_slice()).unwrap_or_default();
+                    let (ipx, pad) = (p(60.0), p(4.0));
+                    let preps: Vec<_> = picks.iter().map(|u| u.icon.as_ref().and_then(|ic| crate::icons::prepared(ic, ipx))).collect();
+                    // 그림이 없는 칸은 이름을 적는다 — 줄마다 높이는 같게 (가장 긴 이름에 맞춘다)
+                    let names: Vec<Option<(i32, i32)>> =
+                        picks.iter().zip(&preps).map(|(u, pr)| pr.is_none().then(|| self.measure(dc, &u.name, Font::Sm, Some(ipx)))).collect();
+                    let ch = names.iter().flatten().map(|s| s.1).fold(ipx, i32::max) + pad * 2;
+                    let cw = names.iter().flatten().map(|s| s.0).fold(ipx, i32::max) + pad * 2;
+                    let area = self.work_area(self.anchor.0, self.anchor.1);
+                    let fit = ((area.right - area.left - pad_x * 2 - 2) / cw).max(1) as usize;
+                    let cols = unique_cols(picks.len()).min(fit);
+                    y += p(4.0);
+                    for (i, u) in picks.iter().enumerate() {
+                        let (cx, cy) = (pad_x + 1 + (i % cols) as i32 * cw, y + (i / cols) as i32 * ch);
+                        let cell = rect(cx, cy, cx + cw, cy + ch);
+                        items.push(Item { kind: Kind::PickCell(i), rect: cell });
+                        match (&preps[i], names[i]) {
+                            (Some(pr), _) => {
+                                let (x, y) = (cx + (cw - ipx) / 2, cy + (ch - ipx) / 2);
+                                items.push(Item { kind: Kind::Icon(pr.clone()), rect: rect(x, y, x + ipx, y + ipx) });
+                            }
+                            (None, Some((w, h))) => {
+                                let (x, y) = (cx + (cw - w) / 2, cy + (ch - h) / 2);
+                                items.push(Item { kind: Kind::Text { text: u.name.clone(), font: Font::Sm, color: UNIQUE, wrap: true }, rect: rect(x, y, x + w, y + h) });
+                            }
+                            _ => {}
+                        }
+                        pick_cells.push(cell);
+                        max_r = max_r.max(cell.right);
+                    }
+                    y += picks.len().div_ceil(cols) as i32 * ch;
+                }
                 Line::RightSegs { title, segs } => {
                     let (th, tw) = match title {
                         Some((t, c)) => {
@@ -1304,6 +1360,7 @@ impl Overlay {
         self.items = items;
         self.groups = groups;
         self.hover_rows = hover_rows;
+        self.pick_cells = pick_cells;
         // 띠 묶음으로 끝나는 창(시세 창)은 마지막 띠를 창 아래 끝에 붙인다 — 띠 뒤 여백 + 창 여백이
         // 빈 줄처럼 남았다. 둥근 모서리는 Windows가 띠까지 함께 깎는다
         let bottom = if matches!(self.content.last(), Some(Line::Bands(_))) { y - p(2.0) + 1 } else { y + pad_y + 1 };
@@ -1387,15 +1444,19 @@ impl Overlay {
 
     /// 결과 창 안 (x, y)에 마우스가 있다 → 그 매물 줄을 밝히고 정보 창을 띄운다 (줄 밖이면 닫는다)
     fn hover_at(&mut self, x: i32, y: i32) {
+        if self.searching {
+            return;
+        }
         let inside = x >= 0 && x < self.size.0;
         let row = if inside { self.hover_rows.iter().find(|&&(t, b, _)| y >= t && y < b).map(|&(_, _, i)| i) } else { None };
-        let row = row.filter(|i| self.details.get(*i).is_some_and(|d| d.is_some()));
+        let row = row.filter(|i| self.details.get(*i).is_some_and(|d| d.is_some())).or_else(|| self.pick_cells.iter().position(|c| contains(c, x, y)));
         if row == self.hover {
             return;
         }
         self.hover = row;
         unsafe { InvalidateRect(self.hwnd, null(), 0) };
         match row {
+            Some(i) if self.picks.is_some() => self.unique_tip(i),
             Some(i) => self.detail_show(i),
             None => self.detail_hide(),
         }
@@ -1460,6 +1521,57 @@ impl Overlay {
         }
         let x = x.max(area.left).min(area.right - w);
         let y = (wy + top).min(area.bottom - h).max(area.top);
+        self.detail_pos = Some((x, y));
+        unsafe {
+            SetWindowPos(self.detail_hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            InvalidateRect(self.detail_hwnd, null(), 0);
+        }
+    }
+
+    /// 미확인 고유 창: 마우스를 올린 그림 바로 밑에 고유 이름(줄이지 않는다)과 poe.ninja 시세
+    fn unique_tip(&mut self, i: usize) {
+        use crate::engine::UniquePrice;
+        let (Some((wx, wy)), Some(&cell)) = (self.pos, self.pick_cells.get(i)) else { return };
+        let Some((game, pick)) = self.picks.as_ref().and_then(|(g, v)| Some((*g, v.get(i)?.clone()))) else { return };
+        let m = self.margin();
+        let p = |v: f64| px(v * m, self.dpi);
+        let (pad_x, pad_y) = (p(10.0), p(8.0));
+        let segs = match &pick.price {
+            UniquePrice::Some(m) => ninja_segs(game, m),
+            UniquePrice::Missing => vec![Seg::Text("poe.ninja 시세 없음".into(), Font::Sm, DIM)],
+            UniquePrice::Pending => vec![Seg::Text("시세 받는 중 — 잠시 후 다시 조회해 주세요".into(), Font::Sm, DIM)],
+        };
+        let dc = unsafe { GetDC(self.detail_hwnd) };
+        let (nw, nh) = self.measure(dc, &pick.name, Font::Strong, None);
+        let top = pad_y + nh + p(3.0);
+        let (mut x, mut vh, mut placed) = (pad_x, 0, Vec::new());
+        for sg in &segs {
+            let (w, h) = match sg {
+                Seg::Text(t, f, _) => self.measure(dc, t, *f, None),
+                Seg::Icon(_, f, k) => {
+                    let h = (self.measure(dc, "가", *f, None).1 as f32 * k).round() as i32;
+                    (h, h)
+                }
+                Seg::Gap(g) => (p(*g as f64), 0),
+            };
+            placed.push(Placed { seg: sg.clone(), x, w, h, from_right: false, prep: prep_of(sg, h) });
+            x += w;
+            vh = vh.max(h);
+        }
+        unsafe { ReleaseDC(self.detail_hwnd, dc) };
+        let (w, h) = ((pad_x + nw).max(x) + pad_x, top + vh + pad_y);
+        self.detail_items = vec![
+            Item { kind: Kind::Text { text: pick.name, font: Font::Strong, color: UNIQUE, wrap: false }, rect: rect(pad_x, pad_y, pad_x + nw, pad_y + nh) },
+            Item { kind: Kind::Band { even: false, box_lr: None, box_h: 0, segs: placed, plain: true, box_if: None }, rect: rect(0, top, w, top + vh) },
+        ];
+        self.detail_size = (w, h);
+        let area = self.work_area(wx, wy);
+        let gap = p(3.0);
+        let x = (wx + (cell.left + cell.right - w) / 2).min(area.right - w).max(area.left);
+        let mut y = wy + cell.bottom + gap;
+        if y + h > area.bottom {
+            y = wy + cell.top - gap - h; // 아래가 모자라면 위에
+        }
         self.detail_pos = Some((x, y));
         unsafe {
             SetWindowPos(self.detail_hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -1604,6 +1716,12 @@ impl Overlay {
     // ---------------- 보여주기 ----------------
 
     fn show(&mut self, anchor: Option<(i32, i32)>, content: Vec<Line>, keep_pos: bool) {
+        self.reset(anchor, content);
+        self.place(keep_pos && self.visible);
+    }
+
+    /// 새 내용으로 갈아 끼운다 (놓는 것은 place)
+    fn reset(&mut self, anchor: Option<(i32, i32)>, content: Vec<Line>) {
         if let Some(a) = anchor {
             self.anchor = a;
         }
@@ -1618,10 +1736,11 @@ impl Overlay {
         self.detail_hide();
         self.hover = None;
         self.details.clear();
+        self.picks = None;
+        self.searching = false;
         self.dps_pick = None;
         self.dps_key = None;
         self.dps_view = None;
-        self.place(keep_pos && self.visible);
     }
 
     /// 용병 그룹을 둘 이상 골랐거나 가중 합계 유사 옵션을 골랐으면 [검색] 자리에 [브라우저에서 열기]. 버튼이 바뀌었으면 true.
@@ -1697,6 +1816,18 @@ impl Overlay {
         }
         let keep = self.visible;
         self.show(if keep { None } else { Some(pos) }, c, keep);
+    }
+
+    /// 미확인 고유: 그 베이스의 고유 그림들 (그림에 마우스를 올리면 이름·poe.ninja 시세)
+    pub fn show_uniques(&mut self, pos: (i32, i32), game: crate::watcher::Game, base: &str, picks: Vec<crate::engine::UniquePick>) {
+        let c = vec![
+            Line::Text(base.into(), Font::Title, self.title_color),
+            Line::Text(format!("미확인 고유 {}개 · 누르면 검색", picks.len()), Font::Sm, DIM),
+            Line::UniqueGrid,
+        ];
+        self.reset(Some(pos), c);
+        self.picks = Some((game, picks));
+        self.place(false);
     }
 
     /// 안내 한 줄 (거래 없음 등) — 시세 창 자리에
@@ -2118,6 +2249,17 @@ impl Overlay {
             unsafe { InvalidateRect(self.hwnd, null(), 0) };
             return;
         }
+        // 미확인 고유 창: 그림 → 그 고유를 미확인으로 검색 (연타로 또 나가지 않게 한 번만)
+        if let Some(name) = self.pick_cells.iter().position(|c| contains(c, x, y)).and_then(|i| Some(self.picks.as_ref()?.1.get(i)?.name.clone())) {
+            if !self.searching {
+                self.searching = true;
+                self.detail_hide(); // 이름 창은 닫고, 결과가 올 때까지 다시 띄우지 않는다
+                self.content.push(Line::Text(format!("{name} 검색 중..."), Font::Sm, DIM));
+                self.place(true);
+                self.pending.push(Action::SearchUnique(name));
+            }
+            return;
+        }
         let Some(idx) = self.items.iter().position(|it| contains(&it.rect, x, y) && matches!(it.kind, Kind::Check { .. } | Kind::Button { .. }))
         else {
             return;
@@ -2175,6 +2317,7 @@ impl Overlay {
                         Action::OpenQuery(chosen)
                     }
                     a @ (Action::RememberDir(..) | Action::RememberBase(..) | Action::RememberDps(..)) => a, // 버튼에 달리지 않는다
+                    a @ Action::SearchUnique(_) => a, // 버튼에 달리지 않는다 (위에서 처리)
                     a @ Action::PriceHour(_) => a, // 메인이 그 시간 시세를 내서 이 자리에 다시 띄운다
                 };
                 self.pending.push(action);
@@ -2292,6 +2435,11 @@ impl Overlay {
                         }
                     }
                     Kind::Icon(p) => crate::icons::draw(mem as _, p, r.left, r.top),
+                    Kind::PickCell(i) => {
+                        if self.hover == Some(*i) {
+                            round_rect(mem, *r, px(4.0 * self.margin(), self.dpi) as f32, BAND_HOVER, None);
+                        }
+                    }
                     Kind::DpsChip { segs, .. } => {
                         // 바탕·테두리 없이 글과 ▾만 (누를 수 있는 자리는 그대로)
                         let pp = |v: f64| px(v * self.margin(), self.dpi);
@@ -2499,6 +2647,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 /// 매물 정보 창: 그리기만 (닫는 건 본 창이 — 마우스가 매물 줄을 벗어나면)
 unsafe extern "system" fn detail_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        // 마우스는 밑의 본 창으로 — 고유 이름 창이 아래 그림을 덮어도 그 그림으로 옮겨 갈 수 있게
+        WM_NCHITTEST => return HTTRANSPARENT as LRESULT,
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
         WM_ERASEBKGND => return 1,
         WM_PAINT => {
@@ -3054,6 +3204,12 @@ mod render_test {
         }
         let eng = crate::engine::Engine::with_http(&cfg, cache.clone(), Some(crate::net::Http::replay(replay)));
         let _ = crate::ENGINE.set(eng.clone());
+        // POE1_GGPK·POE2_GGPK: 고유 그림을 거기서 꺼낸다 (ICONS_DIR에 쓰니 사본 폴더로 줄 것)
+        for (g, env) in [(Game::Poe1, "POE1_GGPK"), (Game::Poe2, "POE2_GGPK")] {
+            if let Ok(p) = std::env::var(env) {
+                crate::icons::set_ggpk(g, Path::new(&p));
+            }
+        }
         // 배율마다 스레드 하나 + 자기 창 하나 (OVERLAY가 thread_local이라 창이 스레드마다 따로) — 동시에 띄워 동시에 찍는다.
         // 창이 겹치지 않게 배율 차례로 왼쪽부터 칸을 나눈다. 게임은 차례로 ('지금' 이동 NOW_SHIFT가 전역)
         let mut cols: Vec<(f64, i32)> = Vec::new();
@@ -3125,6 +3281,31 @@ mod render_test {
                             };
                             let answer = eng.answer(&it);
                             crate::show_answer(Box::new(it.clone()), answer, at);
+                            // 미확인 고유 창: 처음 모습 → 그림마다 마우스를 올린 모습 (첫 칸·마지막 칸)
+                            let cells = with(|o| o.pick_cells.clone()).unwrap_or_default();
+                            if let Some(last) = cells.len().checked_sub(1) {
+                                snap(format!("ui_{key}_{name}_{sc}.bmp"));
+                                for i in [0, last] {
+                                    with(|o| o.hover_at((cells[i].left + cells[i].right) / 2, (cells[i].top + cells[i].bottom) / 2));
+                                    let (a, b) = with(|o| (o.hwnd, o.detail_hwnd)).unwrap();
+                                    screen_shot_pair(a, b, &Path::new(dir).join(format!("ui_{key}_{name}_hover{i}_{sc}.bmp")));
+                                }
+                                // 마지막 그림을 누른다 → main::on_ui가 하는 것 → 검색 결과 창
+                                with(|o| o.click((cells[last].left + cells[last].right) / 2, (cells[last].top + cells[last].bottom) / 2));
+                                snap(format!("ui_{key}_{name}_wait_{sc}.bmp"));
+                                let acts = with(|o| o.take_actions()).unwrap_or_default();
+                                let Some(Action::SearchUnique(pick)) = acts.into_iter().next() else { panic!("{name}: 그림을 눌러도 검색하지 않음") };
+                                let defs = eng.search_defs(*g).unwrap().0;
+                                let (it, on) = crate::search::unidentified_pick(&defs, &it, &pick);
+                                let r = {
+                                    let _one = search_lock.lock().unwrap();
+                                    eng.forget_recent_searches();
+                                    eng.trade_search(&it, &on)
+                                };
+                                crate::show_searched(r.map_err(|e| e.to_string()));
+                                shot(format!("ui_{key}_{name}_result_{sc}.bmp"));
+                                continue;
+                            }
                             // 옵션 창이면 [검색]을 누른 것처럼 (버튼 자리를 클릭 → 창이 내는 동작 그대로)
                             let is_search = |k: &Kind, _: &Overlay| matches!(k, Kind::Button { action: Some(Action::Search(_) | Action::OpenQuery(_)), .. });
                             if center_of(&is_search).is_none() {

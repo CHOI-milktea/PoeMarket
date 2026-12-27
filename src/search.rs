@@ -895,6 +895,14 @@ pub fn available_options(item: &ParsedItem) -> Vec<Opt> {
     opts
 }
 
+/// 미확인 고유 창에서 고른 고유를 찾을 아이템과 조건: 이름만 정하고 나머지는 옵션 창의 기본 체크 그대로 (미확인·타락 제외 …)
+pub fn unidentified_pick(defs: &Defs, item: &ParsedItem, name: &str) -> (ParsedItem, BTreeSet<String>) {
+    let item = ParsedItem { name: name.to_string(), ..item.clone() };
+    let mut on: BTreeSet<String> = available_options(&item).into_iter().filter(|o| o.2).map(|o| o.0).collect();
+    on.extend(mod_options(defs, &item).into_iter().filter(|m| m.2).map(|m| m.0));
+    (item, on)
+}
+
 /// 검색 범위 (하나만): 베이스 / 같은 카테고리 / 상위 묶음. 기본은 '들어가는 칸' 기준 —
 /// 장비는 같은 부위, 일반 주얼은 카테고리가 곧 '모든 주얼', 심연·스킬 군 주얼은 자기 종류.
 /// 플라스크·팅크·호신부는 베이스가 곧 효과라 베이스, 장비가 아닌 것(지도 등)도 베이스.
@@ -3602,6 +3610,21 @@ mod tests {
             filters(&["mod:0", "mod:1", "mod:2"]),
             json!([{"id": "explicit.stat_264262054|9", "value": {"min": 2}}, {"id": "explicit.stat_264262054|11"}])
         );
+    }
+
+    /// 미확인 고유 창에서 고른 고유: 이름 + 베이스 + 미확인 매물만
+    #[test]
+    fn unidentified_unique_pick() {
+        let d = Defs::default();
+        let text = "아이템 종류: 주얼\n아이템 희귀도: 고유\n다이아몬드\n--------\n아이템 레벨: 84\n--------\n미확인\n";
+        let it = crate::item::parse(text, crate::watcher::Game::Poe2).unwrap();
+        assert!(it.name.is_empty() && it.unidentified);
+        let (it, on) = unidentified_pick(&d, &it, "치장한 자");
+        let (q, _) = build_query_with(&d, &it, &on, "any", Variant::Auto, None, None);
+        assert_eq!((&q["query"]["name"], &q["query"]["type"]), (&json!("치장한 자"), &json!("다이아몬드")));
+        let misc = &q["query"]["filters"]["misc_filters"]["filters"];
+        assert_eq!(misc["identified"]["option"], "false");
+        assert_eq!(misc["corrupted"]["option"], "false");
     }
 
     /// 고유는 옵션 수를 기본 체크로 (창백한 군주의 요구 2줄·3줄). 확인 못 한 꼴은 체크를 끄고, 고유가 아니면 없다

@@ -468,6 +468,11 @@ fn show_answer(it: Box<item::ParsedItem>, answer: engine::Answer, pos: (i32, i32
         engine::Answer::Notice { title, message } => {
             overlay::with(|o| o.show_notice(pos, &title, &league, &message));
         }
+        engine::Answer::Uniques { base, picks } => {
+            log!("  미확인 고유: {base} — 고유 {}개 (그림 {}개)", picks.len(), picks.iter().filter(|p| p.icon.is_some()).count());
+            overlay::with(|o| o.show_uniques(pos, it.game, &base, picks));
+            with(|s| s.current = Some(it)); // 그림을 누르면 이 아이템으로 찾는다
+        }
         engine::Answer::Receiving { have, total } => {
             let msg = format!("시세 받는 중 ({have}/{total}시간) — 잠시 후 다시 눌러 주세요");
             overlay::with(|o| o.show_loading(pos, &label, &msg));
@@ -583,6 +588,14 @@ fn on_ui(main: HWND) {
     for a in actions {
         match a {
             overlay::Action::Search(sel) => start_search(main, sel),
+            overlay::Action::SearchUnique(name) => {
+                let Some(it) = with(|s| s.current.clone()).flatten() else { continue };
+                let Some((defs, ..)) = ENGINE.get().and_then(|e| e.search_defs(it.game)) else { continue };
+                log!("미확인 고유 검색: {name}");
+                let (it, on) = search::unidentified_pick(&defs, &it, &name);
+                with(|s| s.current = Some(Box::new(it)));
+                start_search(main, on);
+            }
             overlay::Action::PriceHour(back) => start_price_hour(main, back),
             overlay::Action::OpenQuery(sel) => start_open_query(main, sel),
             overlay::Action::RememberDir(key, d) => {

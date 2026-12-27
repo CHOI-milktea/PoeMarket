@@ -298,6 +298,9 @@ pub struct NinjaLine {
     /// 하루 변동 % — sparkline의 하루 단위 점 중 마지막 둘 (예전 캐시엔 없다)
     #[serde(default)]
     pub d: Option<f64>,
+    /// 고유 줄의 그림 경로 ('art/2ditems/….dds') — 미확인 고유 창
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i: Option<String>,
 }
 
 /// 인게임 교환소에서 체결이 있었던 가장 최근 한 시간의 시세
@@ -376,7 +379,6 @@ impl Prices {
         self.ninja.get(key)
     }
 
-    #[cfg(test)]
     pub fn ninja_unique_count(&self) -> usize {
         self.ninja.keys().filter(|k| k.starts_with("u|")).count()
     }
@@ -1354,7 +1356,7 @@ fn fetch_ninja_lines(http: &Http, game: Game, league: &str, types: &[String]) ->
                 // POE2 primaryValue(신성) · POE1 chaosValue(카오스) — 교환 시세 줄의 p와 같은 단위.
                 // 환산 환율도 이 응답의 것으로 ('rate|stash|화폐' = 그 화폐 1개의 값) — poe.ninja 화면과 같은 값이 나오게
                 // (교환 시세 줄로 바꾸면 영웅적인 비극 7.0이 7.9 카오스로 달라졌다)
-                let rate = |r: f64| NinjaLine { p: Some(r), v: None, c: None, d: None };
+                let rate = |r: f64| NinjaLine { p: Some(r), v: None, c: None, d: None, i: None };
                 for (id, r) in v["core"]["rates"].as_object().into_iter().flatten() {
                     if let Some(r) = r.as_f64().filter(|r| *r > 0.0) {
                         lines.entry(format!("rate|stash|{id}")).or_insert_with(|| rate(1.0 / r));
@@ -1371,6 +1373,7 @@ fn fetch_ninja_lines(http: &Http, game: Game, league: &str, types: &[String]) ->
                         v: line["listingCount"].as_f64(),
                         c: line["sparkLine"]["totalChange"].as_f64(),
                         d: day_change(&line["sparkLine"]["data"]),
+                        i: line["icon"].as_str().and_then(crate::icons::art_of_image),
                     });
                 }
                 continue;
@@ -1383,6 +1386,7 @@ fn fetch_ninja_lines(http: &Http, game: Game, league: &str, types: &[String]) ->
                         v: Some(line["volumePrimaryValue"].as_f64().unwrap_or(0.0)),
                         c: line["sparkline"]["totalChange"].as_f64(),
                         d: day_change(&line["sparkline"]["data"]),
+                        i: None,
                     });
                 }
             }

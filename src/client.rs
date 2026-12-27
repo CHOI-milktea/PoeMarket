@@ -163,7 +163,7 @@ pub fn game_dir_of_pid(pid: u32) -> Option<PathBuf> {
 // ---------------- 캐시 ----------------
 
 /// 파일이 바뀌었는지 볼 표시: (크기, 수정 시각 초)
-fn stamp(ggpk: &Path) -> Option<(u64, f64)> {
+pub(crate) fn stamp(ggpk: &Path) -> Option<(u64, f64)> {
     let m = std::fs::metadata(ggpk).ok()?;
     let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
     Some((m.len(), t))
@@ -661,6 +661,39 @@ pub(crate) fn extract(ggpk: &Path, game: Game) -> R<ClientData> {
     Ok(ClientData { names, labels, stats, classes })
 }
 
+/// 고유 아이템 한글 이름 → 그림 경로 ('art/2ditems/….dds', 소문자).
+/// 고유 보관함 표(UniqueStashLayout)의 앞 두 칸이 이름(Words)과 겉모습(ItemVisualIdentity)의 줄 번호다.
+/// 칸 자리가 바뀌었으면(패치) 엉뚱한 그림 대신 오류 — 이름의 한글·그림 경로 모양으로 확인한다
+pub(crate) fn unique_arts(ggpk: &Path, game: Game) -> R<HashMap<String, String>> {
+    let paths = |name: &str| -> Vec<String> {
+        table_dirs(game).iter().copied().chain(["data/balance/", "data/"]).map(|d| format!("{d}{name}.datc64")).collect()
+    };
+    let (lp, wp, vp) = (paths("uniquestashlayout"), paths("words"), paths("itemvisualidentity"));
+    let mut r = Reader::open(ggpk, &[lp.clone(), wp.clone(), vp.clone()].concat())?;
+    let mut read = |p: &[String]| r.first(p)?.ok_or_else(|| format!("표가 색인에 없음: {}", p[0]));
+    let (layout, words, looks) = (read(&lp)?, read(&wp)?, read(&vp)?);
+    let (layout, words, looks) = (Table::new(&layout)?, Table::new(&words)?, Table::new(&looks)?);
+    if layout.width < 32 || words.width < 56 || looks.width < 16 {
+        return Err("고유 표 구조가 바뀜".into());
+    }
+    let mut out = HashMap::new();
+    let mut bad = 0;
+    for row in 0..layout.rows {
+        let name = layout.key(row, 0).filter(|&k| k < words.rows as u64).and_then(|k| words.string(k as usize, 48));
+        let art = layout.key(row, 16).filter(|&k| k < looks.rows as u64).and_then(|k| looks.string(k as usize, 8)).map(|a| a.to_lowercase());
+        match (name, art) {
+            (Some(n), Some(a)) if has_hangul(&n) && a.starts_with("art/") && a.ends_with(".dds") => {
+                out.entry(n).or_insert(a);
+            }
+            _ => bad += 1,
+        }
+    }
+    if out.is_empty() || bad * 2 > layout.rows {
+        return Err(format!("고유 표 구조가 바뀜 ({}줄 중 {bad}줄을 못 읽음)", layout.rows));
+    }
+    Ok(out)
+}
+
 /// 경로들의 파일을 하나씩 꺼내 `each`에 넘긴다 (색인은 한 번만 훑는다). 색인에 없는 경로는 None.
 /// 다 모아 두지 않으니 한 번에 하나만 메모리에 있다. 읽다 실패하면 거기서 멈추고 오류를 돌려준다.
 pub(crate) fn read_each(ggpk: &Path, paths: &[String], mut each: impl FnMut(&String, Option<Vec<u8>>)) -> R<()> {
@@ -762,6 +795,41 @@ fn utf16z(b: &[u8], p: usize) -> Option<String> {
         }
     }
     String::from_utf16(&u).ok()
+}
+
+/// datc64 표 하나 (고정 너비 줄 + 가변 영역)
+struct Table<'a> {
+    dat: &'a [u8],
+    rows: usize,
+    width: usize,
+    var: &'a [u8],
+}
+
+const NULL_KEY: u64 = 0xfefe_fefe_fefe_fefe;
+
+impl<'a> Table<'a> {
+    fn new(dat: &'a [u8]) -> R<Table<'a>> {
+        let rows = u32_at(dat, 0)? as usize;
+        // 끝까지 (문자열이 없는 표는 표시가 파일 맨 끝 8바이트)
+        let magic = (4..=dat.len().saturating_sub(8))
+            .find(|&p| (p - 4) % rows.max(1) == 0 && dat[p..p + 8] == [0xBB; 8])
+            .ok_or("가변 영역 표시가 없음")?;
+        Ok(Table { dat, rows, width: (magic - 4) / rows.max(1), var: &dat[magic..] })
+    }
+    fn at(&self, row: usize, col: usize) -> usize {
+        4 + row * self.width + col
+    }
+    fn string(&self, row: usize, col: usize) -> Option<String> {
+        let p = u64_at(self.dat, self.at(row, col)).ok()? as usize;
+        if p < 8 || p >= self.var.len() {
+            return None;
+        }
+        utf16z(self.var, p)
+    }
+    /// 다른 표의 줄 번호 (16바이트 중 앞 8바이트). 비어 있으면 None
+    fn key(&self, row: usize, col: usize) -> Option<u64> {
+        u64_at(self.dat, self.at(row, col)).ok().filter(|&k| k != NULL_KEY)
+    }
 }
 
 fn has_hangul(s: &str) -> bool {

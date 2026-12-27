@@ -11,41 +11,9 @@
 use super::*;
 use std::collections::HashSet;
 
-/// datc64 표 하나 (고정 너비 줄 + 가변 영역)
-struct Table<'a> {
-    dat: &'a [u8],
-    rows: usize,
-    width: usize,
-    var: &'a [u8],
-}
-
-const NULL_KEY: u64 = 0xfefe_fefe_fefe_fefe;
-
-impl<'a> Table<'a> {
-    fn new(dat: &'a [u8]) -> R<Table<'a>> {
-        let rows = u32_at(dat, 0)? as usize;
-        // 끝까지 (문자열이 없는 표는 표시가 파일 맨 끝 8바이트)
-        let magic = (4..=dat.len().saturating_sub(8))
-            .find(|&p| (p - 4) % rows.max(1) == 0 && dat[p..p + 8] == [0xBB; 8])
-            .ok_or("가변 영역 표시가 없음")?;
-        Ok(Table { dat, rows, width: (magic - 4) / rows.max(1), var: &dat[magic..] })
-    }
-    fn at(&self, row: usize, col: usize) -> usize {
-        4 + row * self.width + col
-    }
+impl Table<'_> {
     fn i32(&self, row: usize, col: usize) -> i32 {
         u32_at(self.dat, self.at(row, col)).unwrap_or(0) as i32
-    }
-    fn string(&self, row: usize, col: usize) -> Option<String> {
-        let p = u64_at(self.dat, self.at(row, col)).ok()? as usize;
-        if p < 8 || p >= self.var.len() {
-            return None;
-        }
-        utf16z(self.var, p)
-    }
-    /// 다른 표의 줄 번호 (16바이트 중 앞 8바이트). 비어 있으면 None
-    fn key(&self, row: usize, col: usize) -> Option<u64> {
-        u64_at(self.dat, self.at(row, col)).ok().filter(|&k| k != NULL_KEY)
     }
     /// 목록 (개수 u64, 가변 영역 위치 u64) → 원소마다 `each`(가변 영역, 위치)
     fn list<T>(&self, row: usize, col: usize, elem: usize, each: impl Fn(&[u8], usize) -> Option<T>) -> Vec<T> {

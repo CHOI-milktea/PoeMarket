@@ -567,6 +567,19 @@ impl Defs {
     /// 베이스가 장비(장신구·방어구·무기·주얼·플라스크)인지.
     /// 고유 지도·성역 유물·고유 조각은 이름이 같아도 진짜 같은 물건이라 교환소로 가는 게 맞다 —
     /// 이들의 베이스는 장비 묶음이 아니어서 여기서 걸리지 않는다.
+    /// 이 베이스의 고유 이름들 (거래소 목록 차례). 지금은 안 나오는 유산 전용 항목은 뺀다
+    pub fn uniques_of(&self, base: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for e in self.items.iter().flat_map(|c| &c.entries) {
+            if e.flags.unique && e.type_ == base && e.disc.as_deref() != Some("legacy") {
+                if let Some(n) = e.name.as_ref().filter(|n| !n.is_empty() && !out.contains(n)) {
+                    out.push(n.clone());
+                }
+            }
+        }
+        out
+    }
+
     pub fn is_equipment(&self, base_type: &str) -> bool {
         !base_type.is_empty() && self.equip_types.contains(base_type)
     }
@@ -633,5 +646,33 @@ mod split_check {
             let n = cache.load_hours(&format!("{}|", game_key(game))).len();
             println!("  집계 시간대 {n}개 · 예전 집계 파일 남음 {}", cache.path("digest_cache.json").exists());
         }
+    }
+}
+
+#[cfg(test)]
+mod unique_list {
+    use super::*;
+
+    /// 베이스의 고유 목록: 다른 베이스·고유 아닌 것·유산 전용은 빼고, 같은 이름은 한 번만
+    #[test]
+    fn uniques_of_base() {
+        let e = |name: &str, base: &str, disc: Option<&str>, unique: bool| ItemEntry {
+            type_: base.into(),
+            text: None,
+            name: Some(name.into()),
+            disc: disc.map(str::to_string),
+            flags: ItemFlags { unique },
+        };
+        let entries = vec![
+            e("가", "주얼", None, true),
+            e("나", "주얼", Some("legacy"), true),
+            e("가", "주얼", None, true),
+            e("다", "반지", None, true),
+            e("", "주얼", None, false),
+            e("라", "주얼", None, true),
+        ];
+        let d = Defs { items: vec![ItemCat { id: "jewel".into(), entries }], ..Default::default() };
+        assert_eq!(d.uniques_of("주얼"), ["가", "라"]);
+        assert!(d.uniques_of("목걸이").is_empty());
     }
 }
