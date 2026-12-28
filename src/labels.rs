@@ -23,6 +23,8 @@ pub struct Labels {
     pub imbued: Vec<String>,
     /// 미확인 표시 줄
     pub unidentified: Vec<String>,
+    /// 착용할 수 없는 아이템의 안내 줄 — 이름보다 먼저, 자기 구역으로 나온다
+    pub cannot_use: Vec<String>,
     /// 부여된 젬의 보조 효과 줄 틀 ('1레벨 {0} 보조 효과 적용') — 거래소 '부여된' 구역 옵션
     pub built_in_support: Vec<String>,
     /// '아이템 레벨:' (용병 소환장은 '용병 레벨:')
@@ -87,6 +89,7 @@ impl Default for Labels {
             twice_corrupted: v(&["두 번 타락"]),
             imbued: v(&["부여된", "Imbued"]),
             unidentified: v(&["미확인", "Unidentified"]),
+            cannot_use: v(&["아이템 착용 불가. 아이템 효과 미적용", "You cannot use this item. Its stats will be ignored"]),
             built_in_support: v(&["1레벨 {0} 보조 효과 적용"]),
             item_level: v(&["아이템 레벨:", "Item Level:", "용병 레벨:"]),
             stack_size: v(&["중첩 개수:", "Stack Size:"]),
@@ -126,7 +129,8 @@ impl Default for Labels {
 }
 
 /// 게임 데이터에서 가져올 ClientStrings id (client.rs가 이것만 골라 캐시에 둔다)
-pub const CLIENT_IDS: [&str; 42] = [
+pub const CLIENT_IDS: [&str; 43] = [
+    "ItemPopupCannotUseItem",
     "ItemPopupCorrupted",
     "ItemPopupDoubleCorrupted",
     "ItemPopupImbued",
@@ -218,7 +222,8 @@ impl Labels {
         }
         // (문구 id, 담을 목록, 끝에 ':'를 붙이나) — 목록 하나에 문구 여럿이 들어가기도 해서 고르는 함수로
         type Pick = fn(&mut Labels) -> &mut Vec<String>;
-        let table: [(&str, Pick, bool); 28] = [
+        let table: [(&str, Pick, bool); 29] = [
+            ("ItemPopupCannotUseItem", |l| &mut l.cannot_use, false),
             ("ItemDisplayStringItemLevel", |l| &mut l.item_level, true),
             ("ItemDisplayStackSize", |l| &mut l.stack_size, true),
             ("MutatedUniqueName", |l| &mut l.mutated_name, false),

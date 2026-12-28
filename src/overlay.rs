@@ -356,6 +356,8 @@ pub struct Overlay {
     detail_items: Vec<Item>,
     detail_size: (i32, i32),
     detail_pos: Option<(i32, i32)>,
+    /// 이 결과의 매물 정보 창 중 가장 넓은 폭 (처음 띄울 때 잰다) — 매물을 옮겨 다녀도 늘 같은 쪽에 뜨게
+    detail_widest: Option<i32>,
     /// 결과 창 매물마다의 정보 (show_results가 채운다), 마우스를 올린 매물, 매물 띠 자리 (위, 아래, 매물 번호)
     details: Vec<Option<std::sync::Arc<crate::search::ListingDetail>>>,
     hover: Option<usize>,
@@ -610,6 +612,12 @@ fn in_shape(p: (i32, i32), shape: &[(f64, f64)]) -> bool {
     hit
 }
 
+/// 매물 정보 창을 결과 창 왼쪽에 띄울까: 가장 넓은 정보 창(widest)이 오른쪽에 들어가면 오른쪽, 아니면 왼쪽.
+/// 둘 다 모자라면 넓은 쪽
+fn detail_left(left_room: i32, right_room: i32, widest: i32) -> bool {
+    right_room < widest && (left_room >= widest || left_room > right_room)
+}
+
 fn union(a: RECT, b: RECT) -> RECT {
     rect(a.left.min(b.left), a.top.min(b.top), a.right.max(b.right), a.bottom.max(b.bottom))
 }
@@ -711,6 +719,7 @@ impl Overlay {
                 detail_items: Vec::new(),
                 detail_size: (0, 0),
                 detail_pos: None,
+                detail_widest: None,
                 details: Vec::new(),
                 hover: None,
                 hover_rows: Vec::new(),
@@ -1390,6 +1399,7 @@ impl Overlay {
             crate::icons::forget_prepared(); // 예전 크기 그림은 버린다
         }
         self.layout();
+        self.detail_widest = None; // 글자 크기나 내용이 바뀌었을 수 있다
         let (w, h) = self.size;
         let (x, y) = match (keep_pos, self.pos) {
             (true, Some((x, y))) => {
@@ -1462,7 +1472,31 @@ impl Overlay {
         }
     }
 
-    /// 매물 i의 정보 창을 결과 창 오른쪽(모자라면 왼쪽)에, 그 줄 높이에 맞춰 띄운다
+    /// 매물 정보 글의 폭 (줄마다 detail_show와 같은 글꼴로)
+    fn detail_text_w(&self, d: &crate::search::ListingDetail) -> i32 {
+        use crate::search::DetailKind as K;
+        let wrap = self.wrap_px();
+        let dc = unsafe { GetDC(self.detail_hwnd) };
+        let w = d
+            .lines
+            .iter()
+            .filter(|(k, _)| *k != K::Sep)
+            .map(|(k, t)| {
+                let font = match k {
+                    K::Name => Font::Strong,
+                    K::Base => Font::Body,
+                    _ => Font::Sm,
+                };
+                self.measure(dc, t, font, Some(wrap)).0
+            })
+            .max()
+            .unwrap_or(0);
+        unsafe { ReleaseDC(self.detail_hwnd, dc) };
+        w
+    }
+
+    /// 매물 i의 정보 창을 결과 창 오른쪽에, 그 줄 높이에 맞춰 띄운다. 이 결과에서 가장 넓은 정보 창이
+    /// 오른쪽에 안 들어가면 모든 매물을 왼쪽에 (매물마다 좌우로 튀지 않게)
     fn detail_show(&mut self, i: usize) {
         use crate::search::DetailKind as K;
         let (Some(Some(d)), Some((wx, wy))) = (self.details.get(i).cloned(), self.pos) else { return };
@@ -1515,10 +1549,16 @@ impl Overlay {
         self.detail_size = (w, h);
         let gap = p(4.0);
         let area = self.work_area(wx, wy);
-        let mut x = wx + self.size.0 + gap;
-        if x + w > area.right {
-            x = wx - gap - w; // 오른쪽이 모자라면 왼쪽에
-        }
+        let widest = match self.detail_widest {
+            Some(v) => v,
+            None => {
+                let v = self.details.iter().flatten().map(|d| self.detail_text_w(d)).max().unwrap_or(0) + pad_x * 2;
+                self.detail_widest = Some(v);
+                v
+            }
+        };
+        let left = detail_left(wx - gap - area.left, area.right - (wx + self.size.0 + gap), widest);
+        let x = if left { wx - gap - w } else { wx + self.size.0 + gap };
         let x = x.max(area.left).min(area.right - w);
         let y = (wy + top).min(area.bottom - h).max(area.top);
         self.detail_pos = Some((x, y));
@@ -2710,6 +2750,16 @@ unsafe extern "system" fn pick_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 #[cfg(test)]
 mod league_grid_test {
     use super::*;
+
+    /// 매물 정보 창: 가장 넓은 것이 들어가는 쪽 하나로
+    #[test]
+    fn detail_side() {
+        assert!(!detail_left(500, 500, 300));
+        assert!(detail_left(500, 250, 300)); // 좁은 매물은 오른쪽에 들어가도 왼쪽
+        assert!(!detail_left(250, 500, 300));
+        assert!(detail_left(280, 250, 300)); // 둘 다 모자라면 넓은 쪽
+        assert!(!detail_left(200, 250, 300));
+    }
 
     /// 일반 리그 윗줄, 하드코어 아랫줄 (2개씩), 'Hardcore X' → 'HC X', 표시 이름이 다르면 '(id)'
     #[test]

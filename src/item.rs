@@ -309,9 +309,16 @@ pub fn parse(text: &str, game: Game) -> Result<ParsedItem, Unsupported> {
 /// 문구 목록을 정해서 파싱 (비교 시험에서 기본 문구와 게임 데이터 문구를 맞대어 본다)
 pub fn parse_with(text: &str, game: Game, l: &Labels) -> Result<ParsedItem, Unsupported> {
     let has = |list: &[String], s: &str| list.iter().any(|x| x == s);
-    let sections = split_sections(text);
+    let mut sections = split_sections(text);
     if sections.is_empty() {
         return Err(Unsupported);
+    }
+    // 착용할 수 없는 아이템: 안내 줄이 이름 자리에 먼저 나오고 진짜 이름은 다음 구역에 있다 → 안내 줄을 빼고 두 구역을 잇는다
+    let lines = sections[0].len();
+    sections[0].retain(|s| !has(&l.cannot_use, s.trim().trim_end_matches('.')));
+    if sections[0].len() < lines && sections.len() > 1 && sections[0].iter().all(|s| s.contains(':')) {
+        let name = sections.remove(1);
+        sections[0].extend(name);
     }
     let mut item = ParsedItem {
         game,

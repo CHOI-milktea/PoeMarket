@@ -217,7 +217,7 @@ fn wait_copy(before: u32) -> Copied {
 /// (조금 옮기는 것으로는 아이템 정보가 다시 뜨지 않는다 — 아이템에서 완전히 벗어나야).
 static NUDGE: AtomicBool = AtomicBool::new(false);
 /// 옮긴 뒤·돌려놓은 뒤 게임이 커서를 보고 아이템 정보를 다시 띄울 때까지
-const NUDGE_WAIT: Duration = Duration::from_millis(50);
+const NUDGE_WAIT: Duration = Duration::from_millis(80);
 
 pub fn set_nudge(on: bool) {
     NUDGE.store(on, Ordering::Relaxed);

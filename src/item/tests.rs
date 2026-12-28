@@ -559,3 +559,20 @@ fn unidentified_unique() {
     let it = p(UNIQUE, Poe1);
     assert!(!it.unidentified);
 }
+
+/// 착용할 수 없는 아이템 (2026-12-29 사용자 제보): 안내 줄이 이름으로 읽혔다
+#[test]
+fn cannot_use_notice() {
+    let body = "초록엄니\n성역 칼날\n--------\n물리 피해: 22-33 (augmented)\n치명타 명중 확률: 5.00%\n초당 공격 횟수: 1.65 (augmented)\n--------\n요구 사항: 레벨 50, 11 힘, 15 민첩\n--------\n홈: S \n--------\n아이템 레벨: 79\n--------\n{ 고정 속성 부여 }\n흘려보내기의 추가 지속시간 +2(1-2)초\n--------\n{ 고유 속성 부여 — 공격, 속도 }\n공격 속도 14(10-15)% 증가\n{ 고유 속성 부여 — 능력치 }\n민첩 +16(10-20)";
+    let head = "아이템 종류: 한손 검\n아이템 희귀도: 고유\n";
+    let plain = parse(&format!("{head}{body}"), Game::Poe2).ok().unwrap();
+    for cut in ["\n--------\n", "\n"] {
+        let it = parse(&format!("{head}아이템 착용 불가. 아이템 효과 미적용{cut}{body}"), Game::Poe2).ok().unwrap();
+        assert_eq!((it.name.as_str(), it.base_type.as_str(), it.item_level), ("초록엄니", "성역 칼날", Some(79)));
+        // 나머지도 안내 줄이 없을 때와 똑같이 읽는다
+        assert_eq!((&it.sections, &it.implicit_mods, &it.explicit_groups, it.phys, it.aps), (&plain.sections, &plain.implicit_mods, &plain.explicit_groups, plain.phys, plain.aps));
+    }
+    // 마법·일반 아이템은 이름이 한 줄
+    let it = parse("아이템 종류: 장갑\n아이템 희귀도: 마법\n아이템 착용 불가. 아이템 효과 미적용\n--------\n튼튼한 사슬 장갑\n--------\n아이템 레벨: 10", Game::Poe1).ok().unwrap();
+    assert_eq!(it.name, "튼튼한 사슬 장갑");
+}
